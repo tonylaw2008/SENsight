@@ -36,6 +36,22 @@ INSERT INTO public.students (id, student_code, name_zh, name_en, gender, date_of
 ('a0000000-0000-0000-0000-000000000029', 'SEN-2526-029', '石美琴', 'Shek Mei Kam', '女', '2012-07-03', '2A', '非華語', ARRAY['輕度智障'], '在學', 'https://api.dicebear.com/7.x/avataaars/svg?seed=ShekMeiKam&backgroundColor=b6e3f4', '無特別禁忌', false, '弱聽，配戴助聽器', '無', false, NULL, false, false, NULL, '無', '無', '無', '游泳時需取下助聽器', '雙耳中度弱聽，配戴助聽器，定期聽力評估。', false, '口語（配助聽器）', NULL, NULL, false, '無', '步行', '家長接送', '1:4', '獨立', '獨立', false, '自行進食', '一般', '－', '普通餐具', '普通杯', '右手', '無', '中度弱聽', '中度弱聽', '雙耳助聽器', '右手', '書寫組', '鉛筆', '1.5cm', '按需要', '自行如廁', '口語', '石媽媽', '9901-2300', 'Mr. Shek Kumar', '9901-0000', 'Mrs. Shek Anita', '9901-2300', '香港北角健康東街28號康景閣6樓D室', '家長接送', false, '助聽器', NULL, '平衡訓練（聽覺系統影響平衡）', '精細動作，書寫技巧', '聽覺訓練，語音清晰度，語言發展', '一年級程度', '前排中央位置，面向教師', '需面向說話，配合度高', '雙親家庭（非華語）', '語言協助需要', ARRAY['坐姿','感覺統合']),
 ('a0000000-0000-0000-0000-000000000030', 'SEN-2526-030', '方俊賢', 'Fong Chun Yin', '男', '2010-02-27', '4B', '華語', ARRAY['ASD (自閉症譜系)','ADHD (專注力不足/過度活躍症)','PD (肢體殘障)'], '在學', 'https://api.dicebear.com/7.x/avataaars/svg?seed=FongChunYin&backgroundColor=ffdfbf', '無麩質，無酪蛋白飲食', false, '多重問題，情緒行為困難', '利他林及抗精神病藥', false, NULL, false, false, NULL, '無', '無麩質，無酪蛋白要求', '無', '情緒激動時需暫停所有活動', '多重問題，服利他林及抗精神病藥，需監察情緒及行為。', false, '口語', NULL, NULL, false, '無', '步行', '復康巴士', '1:1', '獨立', '獨立', false, '自行進食', '一般（無麩質無酪蛋白）', '－', '普通餐具', '普通杯', '右手', '無', '正常', '正常', '否', '右手', '書寫組', '鉛筆', '1cm', '按需要', '自行如廁', '口語', '方媽媽', '8012-3400', '方志明', '8012-0000', '方鄭雪芬', '8012-3400', '九龍深水埗蘇屋邨蘇屋樓4座401室', '復康巴士', false, '無', '需1:1監護，情緒問題', '感覺統合，協調訓練，體能提升', '情緒調節，感覺飲食，書寫技巧', '社交語言，對話技巧，情緒溝通', '二年級程度', '獨立學習空間，可站立桌', '情緒行為困難，需行為計劃', '單親家庭（母親），照顧壓力大', '定期情緒支援，家庭危機評估中', ARRAY['社交技巧','感覺統合','坐姿']);
 
+-- 1b. Stable AI pseudonyms (matches 20260604000000_ai_public_id.sql)
+WITH numbered AS (
+  SELECT
+    id,
+    row_number() OVER (
+      PARTITION BY coalesce(demo_tenant_id::text, 'real')
+      ORDER BY created_date, id
+    ) AS rn
+  FROM public.students
+  WHERE ai_public_id IS NULL
+)
+UPDATE public.students s
+SET ai_public_id = 'Stud' || lpad(n.rn::text, 3, '0')
+FROM numbered n
+WHERE s.id = n.id;
+
 -- 2. (therapy_records removed from frontend — table kept for historical reference)
 
 -- 3. Notifications (6 records)

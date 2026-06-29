@@ -23,6 +23,14 @@ OPENAI_MODEL=gpt-4.1-mini
 OPENAI_BASE_URL=https://api.openai.com/v1
 ```
 
+```
+➜  Local:   http://localhost:5173/
+[0]   ➜  Network: http://10.1.50.15:5173/
+[0]   ➜  Network: http://172.30.0.1:5173/
+```
+
+
+
 ## Supabase structure
 
 - SQL migrations live in `supabase/migrations`
