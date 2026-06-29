@@ -1,0 +1,1107 @@
+import express from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { createClient } from '@supabase/supabase-js';
+import {
+  buildChatbotPrompt,
+  buildTimelineSummaryPrompt,
+  buildDeterministicListResult,
+  buildListAdvicePrompt,
+  buildConversationContextBlock,
+  buildChatHistorySummarizePrompt,
+  shouldUseDeterministicList,
+  CHATBOT_SYSTEM_MESSAGE,
+  TIMELINE_SYSTEM_MESSAGE,
+} from './lib/aiResponseStandard.js';
+
+const CHAT_USER_MSG_MAX = 100;
+const CHAT_HISTORY_MAX = 10;
+const ROLES_CAN_IMPERSONATE = ['admin', 'principal', 'vice_principal', 'assistant_principal', 'demo_admin'];
+const VALID_IMPERSONATE_ROLES = new Set([
+  'principal', 'vice_principal', 'assistant_principal', 'admin',
+  'subject_head', 'class_teacher', 'subject_teacher',
+  'pt', 'ot', 'st', 'social_worker', 'ta', 'janitor',
+]);
+import { logAiApi, callChatCompletions, logStreamEnd } from './lib/llmApiLog.js';
+import { logPiiAudit } from './lib/piiAuditLog.js';
+import {
+  buildAliasMaps,
+  buildRedactedServerContext,
+  buildRedactedListResult,
+  extractLocalNames,
+  extractLocalNamesFromHistory,
+  isDefinitionQuery,
+  redactText,
+  rehydrateForClient,
+  attachAiAliases,
+  resolveStaffAiAlias,
+  maskPhonesInText,
+} from './lib/piiRedaction.js';
+
+function setRehydrateScope(relevantStudents, tenantStudents, piiMaps, staffEntry, { allowTenantFallback = true } = {}) {
+  const scope = relevantStudents?.length
+    ? relevantStudents
+    : allowTenantFallback
+      ? tenantStudents
+      : [];
+  return {
+    rehydrateStudents: attachAiAliases(scope, piiMaps),
+    scopedPiiMaps: buildAliasMaps({ students: scope, staff: staffEntry ? [staffEntry] : [] }),
+  };
+}
+
+dotenv.config({ override: true });
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = process.env.PORT || 4000;
+
+app.use(cors());
+app.use(express.json());
+
+// Role defaults in case DB is missing
+const DEFAULT_ROLE_ACCESS = {
+  basic: [0,0], medical: [0,0], pt: [0,0], ot: [0,0], st: [0,0], 
+  social: [0,0], academic: [0,0], transport: [0,0], behavior: [0,0],
+  learning: [0,0]
+};
+
+const ACCESS_LABELS = {
+  basic: '個人基本資料',
+  medical: '飲食與醫療',
+  pt: 'PT 物理治療',
+  ot: 'OT 職業治療',
+  st: 'ST 言語治療',
+  social: '家庭與社工',
+  academic: '學業與行為',
+  transport: '交通與安全',
+  behavior: '行為紀錄',
+  learning: '學習進度與里程碑',
+};
+
+function getAge(dateString) {
+  if (!dateString) return null;
+  const today = new Date();
+  const birthDate = new Date(dateString);
+  let age = today.getFullYear() - birthDate.getFullYear();
+  const m = today.getMonth() - birthDate.getMonth();
+  if (m < 0 || (m === 0 && today.getDate() < birthDate.getDate())) {
+    age--;
+  }
+  return age;
+}
+
+async function fetchTenantStudents(adminClient, authUserId) {
+  const { data: tenantData } = await adminClient
+    .from('users')
+    .select('demo_tenant_id')
+    .eq('auth_user_id', authUserId)
+    .single();
+  const tenantId = tenantData?.demo_tenant_id;
+  let query = adminClient.from('students').select('*').neq('status', '已封存');
+  if (tenantId) query = query.eq('demo_tenant_id', tenantId);
+  else query = query.is('demo_tenant_id', null);
+  const { data } = await query;
+  return data || [];
+}
+
+/** Remove model thinking blocks and English analysis preambles before the real answer. */
+function stripLlmThinking(text) {
+  if (!text) return '';
+  let s = String(text);
+  s = s.replace(/<think[\s\S]*?<\/think>/gi, '');
+  s = s.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  s = s.replace(/<think>[\s\S]*?<\/redacted_thinking>/gi, '');
+  const cjkStart = s.search(/[\u4e00-\u9fff]/);
+  if (cjkStart > 0) {
+    const prefix = s.slice(0, cjkStart);
+    if (/\*\s+\*\*Analyze|Apply Rules|Drafting Response|Determine Required/i.test(prefix)) {
+      s = s.slice(cjkStart);
+    }
+  }
+  s = s.replace(/^根據您的查詢[，,]\s*/u, '');
+  s = s.replace(/^作為[^，。\n]{0,20}助理[，,]\s*/u, '');
+  return s.trim();
+}
+
+function buildChatCompletionBody({ model, messages, max_tokens, temperature, stream, response_json_schema }) {
+  const body = {
+    model,
+    messages,
+    max_tokens: max_tokens ?? 3000,
+    temperature: temperature ?? 0.3,
+    stream: Boolean(stream),
+    reasoning_effort: 'none',
+  };
+  if (response_json_schema) {
+    body.response_format = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'structured_response',
+        schema: response_json_schema,
+      },
+    };
+  }
+  return body;
+}
+
+async function pipeUpstreamSseToClient(res, upstreamResponse, { maps, students, auditMeta } = {}) {
+  const reader = upstreamResponse.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let charCount = 0;
+  let rawAcc = '';
+  let sentLen = 0;
+
+  const emitRehydrated = (full) => {
+    if (full.length < sentLen) {
+      charCount += full.length;
+      res.write(`data: ${JSON.stringify({ replace: full })}\n\n`);
+      sentLen = full.length;
+      return;
+    }
+    const delta = full.slice(sentLen);
+    sentLen = full.length;
+    if (!delta) return;
+    charCount += delta.length;
+    res.write(`data: ${JSON.stringify({ delta })}\n\n`);
+  };
+
+  const emitChunk = (chunk) => {
+    if (!chunk) return;
+    if (maps?.tokenToReal?.size || students?.length) {
+      rawAcc += chunk;
+      emitRehydrated(rehydrateForClient(rawAcc, maps, students));
+    } else {
+      charCount += chunk.length;
+      res.write(`data: ${JSON.stringify({ delta: chunk })}\n\n`);
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payload = trimmed.slice(5).trim();
+      if (payload === '[DONE]') continue;
+      try {
+        const parsed = JSON.parse(payload);
+        const delta = parsed.choices?.[0]?.delta;
+        const chunk = delta?.content;
+        if (chunk) emitChunk(chunk);
+      } catch {
+        // ignore malformed SSE chunks
+      }
+    }
+  }
+
+  if (maps?.tokenToReal?.size || students?.length) {
+    const finalText = rehydrateForClient(rawAcc, maps, students);
+    if (finalText.length !== sentLen) {
+      emitRehydrated(finalText);
+    }
+  }
+
+  if (auditMeta && rawAcc) {
+    logPiiAudit('inbound', {
+      ...auditMeta,
+      rawFromLlm: rawAcc,
+      deliveredToClient: rehydrateForClient(rawAcc, maps, students),
+    });
+  }
+
+  return charCount;
+}
+
+function beginSseResponse(res) {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+}
+
+async function streamChatCompletionToClient(res, { baseUrl, apiKey, requestBody, label, meta, maps, students, auditMeta }) {
+  beginSseResponse(res);
+  const streamStarted = Date.now();
+
+  const result = await callChatCompletions({
+    baseUrl,
+    apiKey,
+    requestBody: { ...requestBody, stream: true },
+    label,
+    meta,
+  });
+
+  if (!result.ok) {
+    res.write(`data: ${JSON.stringify({ error: result.errorText })}\n\n`);
+    res.end();
+    return;
+  }
+
+  const charCount = await pipeUpstreamSseToClient(res, result.response, { maps, students, auditMeta });
+  logStreamEnd({
+    label,
+    meta,
+    durationMs: Date.now() - streamStarted,
+    charCount,
+  });
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+async function streamListThenAdvice(res, { baseUrl, apiKey, prefix, requestBody, label, meta, maps, students, auditMeta }) {
+  beginSseResponse(res);
+  res.write(`data: ${JSON.stringify({ delta: prefix })}\n\n`);
+  const streamStarted = Date.now();
+
+  const result = await callChatCompletions({
+    baseUrl,
+    apiKey,
+    requestBody: { ...requestBody, stream: true },
+    label: label || 'chatbot_list_advice',
+    meta,
+  });
+
+  if (!result.ok) {
+    res.write(`data: ${JSON.stringify({ error: result.errorText || '無法產生前線注意' })}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+    return;
+  }
+
+  const charCount = await pipeUpstreamSseToClient(res, result.response, { maps, students, auditMeta });
+  logStreamEnd({
+    label: label || 'chatbot_list_advice',
+    meta,
+    durationMs: Date.now() - streamStarted,
+    charCount: prefix.length + charCount,
+  });
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+function normalizeAdviceSection(advice, maps, students) {
+  let text = stripLlmThinking(advice || '').trim();
+  if (maps || students?.length) text = rehydrateForClient(text, maps, students);
+  if (!text || text.includes('【結果】')) return '';
+  if (!text.startsWith('【')) {
+    text = `【前線注意】${text}`;
+  }
+  return `\n\n${text}`;
+}
+
+function sanitizeChatHistory(history) {
+  if (!Array.isArray(history)) return [];
+  return history
+    .filter((m) => m && (m.role === 'user' || m.role === 'bot') && String(m.text || '').trim())
+    .map((m) => ({ role: m.role, text: String(m.text).trim().slice(0, 2000) }))
+    .slice(-CHAT_HISTORY_MAX);
+}
+
+async function summarizeChatHistory({ messages, priorSummary, baseUrl, apiKey, model, meta, maps }) {
+  if (!messages?.length) return priorSummary || '';
+  const redactedMessages = maps
+    ? messages.map((m) => ({ ...m, text: redactText(m.text, maps) }))
+    : messages;
+  const redactedPrior = maps ? redactText(priorSummary, maps) : priorSummary;
+  const summarizeBody = buildChatCompletionBody({
+    model,
+    temperature: 0.2,
+    max_tokens: 220,
+    stream: false,
+    messages: [
+      { role: 'system', content: '你是對話摘要助手。只輸出繁體中文摘要正文。' },
+      { role: 'user', content: buildChatHistorySummarizePrompt(redactedMessages, redactedPrior) },
+    ],
+  });
+  const result = await callChatCompletions({
+    baseUrl,
+    apiKey,
+    requestBody: summarizeBody,
+    label: 'chat_summarize',
+    meta,
+  });
+  if (!result.ok) {
+    console.error('[LLM] chat_summarize failed:', result.errorText);
+    return priorSummary || '';
+  }
+  return stripLlmThinking(result.data?.choices?.[0]?.message?.content ?? '') || priorSummary || '';
+}
+
+async function resolveConversationContext({ history, conversationSummary, baseUrl, apiKey, model, meta, maps }) {
+  let recent = sanitizeChatHistory(history);
+  let summary = String(conversationSummary || '').slice(0, 3000);
+  if (maps) {
+    summary = redactText(summary, maps);
+    recent = recent.map((m) => ({ ...m, text: redactText(m.text, maps) }));
+  }
+
+  if (recent.length > CHAT_HISTORY_MAX) {
+    const excess = recent.slice(0, recent.length - CHAT_HISTORY_MAX);
+    recent = recent.slice(-CHAT_HISTORY_MAX);
+    summary = await summarizeChatHistory({
+      messages: excess,
+      priorSummary: summary,
+      baseUrl,
+      apiKey,
+      model,
+      meta,
+      maps,
+    });
+  }
+
+  return {
+    conversationContext: buildConversationContextBlock({ conversationSummary: summary, history: recent }),
+    conversationSummary: summary,
+    history: recent,
+  };
+}
+
+// Helper to handle LLM requests
+app.post('/api/llm', async (req, res) => {
+  try {
+    // 1. Security Check: Authenticate User via Supabase JWT
+    const authHeader = req.headers.authorization;
+    if (!authHeader) {
+      return res.status(401).json({ error: 'Unauthorized: Missing token' });
+    }
+
+    const supabaseUrl = process.env.VITE_SUPABASE_URL;
+    const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY;
+
+    if (!supabaseUrl || !supabaseAnonKey) {
+      return res.status(500).json({ error: 'Server configuration error' });
+    }
+
+    const userClient = createClient(supabaseUrl, supabaseAnonKey, {
+      global: { headers: { Authorization: authHeader } },
+    });
+    
+    const { data: { user: caller } } = await userClient.auth.getUser();
+    if (!caller) {
+      return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+    }
+
+    // 2. Security Check: Fetch REAL user role from DB to prevent role spoofing
+    const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!supabaseServiceKey) {
+      return res.status(500).json({ error: 'Server configuration error' });
+    }
+    
+    const adminClient = createClient(supabaseUrl, supabaseServiceKey);
+    const { data: userProfile } = await adminClient
+      .from('users')
+      .select('role, full_name, can_use_ai')
+      .eq('auth_user_id', caller.id)
+      .single();
+
+    if (userProfile && userProfile.can_use_ai === false) {
+      return res.status(403).json({ error: '您目前沒有使用 AI 功能的權限。' });
+    }
+
+    const actualRole = userProfile?.role || 'authenticated';
+    const actualName = userProfile?.full_name || caller.email;
+
+    const { prompt: reqPrompt, action, payload, response_json_schema, stream: wantStream } = req.body;
+
+    // Allow admins and demo_admin to impersonate roles for testing/demo purposes
+    let effectiveRole = actualRole;
+    if (
+      payload?.impersonate_role &&
+      ROLES_CAN_IMPERSONATE.includes(actualRole) &&
+      VALID_IMPERSONATE_ROLES.has(payload.impersonate_role)
+    ) {
+      effectiveRole = payload.impersonate_role;
+    }
+
+    logAiApi('client_request', {
+      action: action || 'prompt',
+      stream: Boolean(wantStream),
+      userId: caller.id,
+      actualRole,
+      effectiveRole,
+      userMsgLength: payload?.userMsg ? String(payload.userMsg).length : 0,
+    });
+
+    let piiMaps = null;
+    let scopedPiiMaps = null;
+    let rehydrateStudents = [];
+
+    // 3. Security Check: Limit Payload Length
+    const payloadString = JSON.stringify(payload || {});
+    const promptString = reqPrompt || '';
+    if (payloadString.length > 8000 || promptString.length > 8000) {
+      return res.status(400).json({ error: 'Payload too large. Request blocked for security.' });
+    }
+    
+    let prompt = reqPrompt;
+    let listQueryMode = null;
+
+    // 4. Construct Prompts Server-Side using Verified Data
+    const apiKey = process.env.OPENAI_API_KEY;
+    const model = process.env.OPENAI_MODEL || 'openai/gpt-4.1-mini';
+    let baseUrl = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
+    
+    // Safeguard in case the user includes /chat/completions in the base URL
+    if (baseUrl.endsWith('/chat/completions')) {
+      baseUrl = baseUrl.replace(/\/chat\/completions$/, '');
+    }
+
+    console.log(`[LLM] Using API Endpoint: ${baseUrl}/chat/completions`);
+
+    if (!apiKey) {
+      return res.status(500).json({ error: 'OPENAI_API_KEY is not configured.' });
+    }
+
+    if (action === 'chat_summarize' && payload) {
+      const messages = sanitizeChatHistory(payload.messages);
+      const priorSummary = String(payload.priorSummary || '').slice(0, 3000);
+      const tenantStudents = await fetchTenantStudents(adminClient, caller.id);
+      piiMaps = buildAliasMaps({
+        students: tenantStudents,
+        staff: [{ id: caller.id, full_name: actualName, email: caller.email }],
+      });
+      rehydrateStudents = attachAiAliases(tenantStudents, piiMaps);
+      logPiiAudit('outbound', {
+        action: 'chat_summarize',
+        messagesOriginal: messages.map((m) => m.text).join(' | '),
+        messagesRedacted: messages.map((m) => redactText(m.text, piiMaps)).join(' | '),
+      });
+      const summary = await summarizeChatHistory({
+        messages,
+        priorSummary,
+        baseUrl,
+        apiKey,
+        model,
+        meta: { userId: caller.id, role: actualRole, action: 'chat_summarize' },
+        maps: piiMaps,
+      });
+      const delivered = rehydrateForClient(summary, piiMaps, rehydrateStudents);
+      logPiiAudit('inbound', { action: 'chat_summarize', rawFromLlm: summary, deliveredToClient: delivered });
+      return res.json({ result: delivered });
+    }
+
+    if (action === 'chatbot' && payload) {
+      const userMsg = String(payload.userMsg || '').trim();
+      if (!userMsg) {
+        return res.status(400).json({ error: '請輸入查詢內容。' });
+      }
+      if (userMsg.length > CHAT_USER_MSG_MAX) {
+        return res.status(400).json({ error: `查詢內容不可超過 ${CHAT_USER_MSG_MAX} 字。` });
+      }
+      payload.userMsg = userMsg;
+
+      const tenantStudents = await fetchTenantStudents(adminClient, caller.id);
+      piiMaps = buildAliasMaps({
+        students: tenantStudents,
+        staff: [{ id: caller.id, full_name: actualName, email: caller.email }],
+      });
+      const staffAlias = piiMaps.realToToken.get(actualName) || resolveStaffAiAlias({ id: caller.id });
+      const convoResolved = await resolveConversationContext({
+        history: payload.history,
+        conversationSummary: payload.conversationSummary,
+        baseUrl,
+        apiKey,
+        model,
+        meta: { userId: caller.id, role: effectiveRole, action: 'chatbot' },
+        maps: piiMaps,
+      });
+      const { conversationContext } = convoResolved;
+
+      const localNames = extractLocalNames(userMsg, tenantStudents);
+      const contextNames = extractLocalNamesFromHistory(convoResolved.history, tenantStudents);
+      const resolvedNames = localNames.length > 0 ? localNames : contextNames;
+      const definitionQuery = isDefinitionQuery(userMsg);
+      const redactedUserMsg = redactText(userMsg, piiMaps);
+      rehydrateStudents = attachAiAliases(tenantStudents, piiMaps);
+
+      logPiiAudit('outbound', {
+        action: 'chatbot',
+        userMsgOriginal: userMsg,
+        userMsgRedacted: redactedUserMsg,
+      });
+
+      console.log('[LLM] Chatbot payload:', {
+        userMsgLength: userMsg.length,
+        historyLen: payload.history?.length,
+        localNameCount: localNames.length,
+        contextNameCount: contextNames.length,
+        definitionQuery,
+      });
+
+      // Fetch user's permissions from DB
+      const { data: permRow } = await adminClient.from('role_permissions').select('permissions').eq('role', effectiveRole).single();
+      const accessMap = permRow?.permissions || DEFAULT_ROLE_ACCESS;
+      
+      // Convert DB permissions ([view, edit]) into true/false for viewing
+      const access = Object.fromEntries(Object.entries(accessMap).map(([k, v]) => [k, v[0] === 1]));
+
+      // 4.1 Use AI to analyze the query and extract search parameters
+      const extractionPrompt = `SYSTEM CONTEXT:
+You are an AI query router for a Hong Kong Special Educational Needs (SEN) school database. 
+Your job is to extract search filters from the user's query into a structured JSON format.
+
+AVAILABLE DATABASE SCHEMA (For your understanding of what data exists in the records):
+- Basic: name_zh (String, 姓名), student_code (String, 學號), class_name (String, 班別), gender (String), age (Number), disability_types (Array)
+- Medical: medical_conditions (String), medications (String), dietary_restrictions (String), dietary_alert (Boolean), drug_allergy (String), food_allergy (String), swallowing_disorder (Boolean), epilepsy (Boolean)
+- Therapy: pt_goals, ot_goals, st_goals (Strings)
+- Other: family_background, social_worker_notes, academic_level, behavior_notes, transport_mode (Strings), wheelchair (Boolean)
+
+EXTRACTION RULES:
+1. NAMES: Always return empty "names" array (resolved on server). Do not extract person names.
+2. SPECIFIC CLASSES: Extract exact class names (e.g., "1A", "2B") into the "classes" array. DO NOT put symptoms here.
+3. STRUCTURED FILTERS: If the user asks about specific conditions, extract them into the "filters" array. Each filter must have a "field", "operator", and "value".
+   - "swallowing difficulty" / "吞嚥" -> {"field": "swallowing_disorder", "operator": "eq", "value": true}
+   - "wheelchair" / "輪椅" -> {"field": "wheelchair", "operator": "eq", "value": true}
+   - "epilepsy" / "癲癇" -> {"field": "epilepsy", "operator": "eq", "value": true}
+   - "food allergy" / "食物過敏" -> {"field": "food_allergy", "operator": "not_empty", "value": true}
+   - "drug allergy" / "藥物過敏" -> {"field": "drug_allergy", "operator": "not_empty", "value": true}
+   - "autism" / "自閉症" -> {"field": "disability_types", "operator": "contains", "value": "自閉症"}
+   - "older than 10" / "大於10歲" -> {"field": "age", "operator": "gt", "value": 10}
+   - Other symptoms -> {"field": "general_keyword", "operator": "contains", "value": "..."}
+4. NO BULK DATA: If the user asks for "all students", "全校", "全體學員", "everyone" without any specific condition, set needs_data to false.
+5. GENERAL KNOWLEDGE: If the user asks for general advice (e.g., "How to handle autism?") without asking "who" or "which students", set needs_data to false.
+6. DEFINITION/GLOSSARY: If the user asks what a term means (e.g. "指的是什麼", "是什麼意思", "定義"), set needs_data to false even if prior conversation mentioned a student.
+7. STRICT EXTRACTION: ONLY extract filters, names, or classes that are EXPLICITLY mentioned in the user's query. DO NOT invent, guess, or hallucinate filters. DO NOT copy filters from the examples unless the user explicitly asks for them.
+8. DIRECT OUTPUT: Output ONLY the JSON object. Do not include any thought process, reasoning, or markdown formatting outside the JSON.
+
+OUTPUT FORMAT:
+- needs_data (boolean): True if specific names, classes, or filters are provided to search the database.
+- names (array of strings): Always [].
+- classes (array of strings): Exact school class names mentioned.
+- filters (array of objects): Structured filters for database querying.
+
+EXAMPLES:
+[
+  {"Query": "hi", "Output": {"needs_data": false, "names": [], "classes": [], "filters": []}},
+  {"Query": "告訴我學生甲的進度", "Output": {"needs_data": true, "names": [], "classes": [], "filters": []}},
+  {"Query": "2A班的學生有誰有食物過敏？", "Output": {"needs_data": true, "names": [], "classes": ["2A"], "filters": [{"field": "food_allergy", "operator": "not_empty", "value": true}]}},
+  {"Query": "Who has swallowing difficulty?", "Output": {"needs_data": true, "names": [], "classes": [], "filters": [{"field": "swallowing_disorder", "operator": "eq", "value": true}]}},
+  {"Query": "如何教導有自閉症的學生？", "Output": {"needs_data": false, "names": [], "classes": [], "filters": []}},
+  {"Query": "所有學生的資料", "Output": {"needs_data": false, "names": [], "classes": [], "filters": []}}
+]
+
+Now, process the following User Query and output ONLY the JSON object. Do NOT invent any names or classes that are not in the query.
+${conversationContext ? `\n${conversationContext}(Use conversation context to resolve follow-up questions like "他/她/那個學生".)\n` : ''}
+User Query: "${redactedUserMsg}"`;
+      
+      const extractBody = buildChatCompletionBody({
+        model,
+        temperature: 0.1,
+        stream: false,
+        messages: [
+          { role: 'system', content: 'You are a data extraction router for a SEN school database. You only output JSON. Extract names, classes, and structured filters for searching.' },
+          { role: 'user', content: extractionPrompt },
+        ],
+      });
+      extractBody.response_format = {
+          type: 'json_schema',
+          json_schema: {
+            name: 'search_criteria',
+            schema: {
+              type: "object",
+              properties: {
+                needs_data: { type: "boolean" },
+                names: { type: "array", items: { type: "string" } },
+                classes: { type: "array", items: { type: "string" } },
+                filters: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      field: { type: "string" },
+                      operator: { type: "string", enum: ["eq", "contains", "not_empty", "gt", "lt"] },
+                      value: {
+                        anyOf: [
+                          { type: "string" },
+                          { type: "boolean" },
+                          { type: "number" }
+                        ]
+                      }
+                    },
+                    required: ["field", "operator", "value"],
+                    additionalProperties: false
+                  }
+                }
+              },
+              required: ["needs_data", "names", "classes", "filters"],
+              additionalProperties: false
+            },
+            strict: true
+          }
+        };
+
+      let analysis = { needs_data: true, names: [], classes: [], filters: [] };
+      const llmMeta = { userId: caller.id, role: effectiveRole, action: 'chatbot' };
+      try {
+        const extractResult = await callChatCompletions({
+          baseUrl,
+          apiKey,
+          requestBody: extractBody,
+          label: 'chatbot_extract_filters',
+          meta: llmMeta,
+        });
+        if (extractResult.ok && extractResult.data) {
+          let rawContent = extractResult.data.choices?.[0]?.message?.content || '';
+          rawContent = stripLlmThinking(rawContent);
+          analysis = JSON.parse(rawContent);
+          if (!analysis.filters) analysis.filters = [];
+          console.log('[LLM] Extracted Search Criteria:', JSON.stringify({
+            needs_data: analysis.needs_data,
+            classCount: analysis.classes?.length,
+            filterCount: analysis.filters?.length,
+          }));
+        }
+      } catch (e) {
+        console.error('Failed to extract search criteria via AI:', e);
+      }
+
+      if (definitionQuery) {
+        analysis.names = [];
+        analysis.needs_data = false;
+        analysis.filters = [];
+      } else if (resolvedNames.length > 0) {
+        analysis.names = resolvedNames;
+        analysis.needs_data = true;
+      } else {
+        analysis.names = [];
+      }
+
+      // Security: Build context entirely on the backend to prevent unauthorized data access
+      let relevantStudents = [];
+      if (analysis.needs_data) {
+        const allStudents = tenantStudents;
+
+        const hasNames = analysis.names && analysis.names.length > 0;
+        const hasClasses = analysis.classes && analysis.classes.length > 0;
+        const f = analysis.filters || [];
+        const hasFilters = f.length > 0;
+
+        if (hasNames || hasClasses || hasFilters) {
+          relevantStudents = (allStudents || []).filter(s => {
+            // Calculate age for filtering if needed
+            s.age = getAge(s.date_of_birth);
+
+            // 1. Check Filters (AND logic across provided filters)
+            let matchFilters = true;
+            for (const filter of f) {
+              const { field, operator, value } = filter;
+              if (field === 'general_keyword') {
+                const lowerK = String(value).toLowerCase();
+                const keywordMatch = (
+                  (s.medical_conditions && String(s.medical_conditions).toLowerCase().includes(lowerK)) ||
+                  (s.dietary_restrictions && String(s.dietary_restrictions).toLowerCase().includes(lowerK)) ||
+                  (s.behavior_notes && String(s.behavior_notes).toLowerCase().includes(lowerK)) ||
+                  (s.pt_goals && String(s.pt_goals).toLowerCase().includes(lowerK)) ||
+                  (s.ot_goals && String(s.ot_goals).toLowerCase().includes(lowerK)) ||
+                  (s.st_goals && String(s.st_goals).toLowerCase().includes(lowerK)) ||
+                  (s.social_worker_notes && String(s.social_worker_notes).toLowerCase().includes(lowerK))
+                );
+                matchFilters = matchFilters && keywordMatch;
+              } else if (operator === 'eq') {
+                if (field === 'epilepsy') {
+                  matchFilters = matchFilters && s.epilepsy === true;
+                } else if (field === 'swallowing_disorder') {
+                  matchFilters = matchFilters && s.swallowing_disorder === true;
+                } else if (field === 'wheelchair') {
+                  matchFilters = matchFilters && s.wheelchair === true;
+                } else if (typeof value === 'boolean') {
+                  matchFilters = matchFilters && Boolean(s[field]) === value;
+                } else {
+                  matchFilters = matchFilters && (String(s[field]).toLowerCase() === String(value).toLowerCase());
+                }
+              } else if (operator === 'contains') {
+                const lowerValue = String(value).toLowerCase();
+                if (Array.isArray(s[field])) {
+                  matchFilters = matchFilters && s[field].some(item => String(item).toLowerCase().includes(lowerValue));
+                } else {
+                  matchFilters = matchFilters && (s[field] && String(s[field]).toLowerCase().includes(lowerValue));
+                }
+              } else if (operator === 'not_empty') {
+                if (value === true) {
+                  matchFilters = matchFilters && (!!s[field] && String(s[field]).trim() !== '' && s[field] !== '無');
+                } else {
+                  matchFilters = matchFilters && (!s[field] || String(s[field]).trim() === '' || s[field] === '無');
+                }
+              } else if (operator === 'gt') {
+                matchFilters = matchFilters && (s[field] > value);
+              } else if (operator === 'lt') {
+                matchFilters = matchFilters && (s[field] < value);
+              }
+            }
+
+            // 2. Check Names OR Classes
+            // A student is included if they match the explicit Name OR Class (if provided), AND they match ALL explicit Filters.
+            const matchesNameOrClass = (!hasNames && !hasClasses) ||
+                                       (hasNames && analysis.names.some((n) => {
+                                         const q = String(n).trim();
+                                         return (
+                                           (s.name_zh && s.name_zh === q) ||
+                                           (s.name_en && s.name_en.toLowerCase() === q.toLowerCase())
+                                         );
+                                       })) ||
+                                       (hasClasses && analysis.classes.some(c => s.class_name && s.class_name.toLowerCase().includes(c.toLowerCase())));
+
+            return matchesNameOrClass && matchFilters;
+          });
+          
+          console.log(`[LLM] Found ${relevantStudents.length} matching students.`);
+        } else {
+          // Never pull ALL students to avoid context overflow and privacy issues
+          relevantStudents = [];
+          analysis.needs_data = false;
+        }
+      }
+
+      const accessibleCategories = Object.entries(access).filter(([, v]) => v).map(([k]) => ACCESS_LABELS[k]).filter(Boolean);
+      const accessDesc = accessibleCategories.join('、');
+      relevantStudents = attachAiAliases(relevantStudents, piiMaps);
+      const staffEntry = { id: caller.id, full_name: actualName, email: caller.email };
+      const scopeStudents = definitionQuery
+        ? []
+        : relevantStudents.length > 0
+          ? relevantStudents
+          : resolvedNames.length === 1
+            ? tenantStudents.filter((s) => resolvedNames.includes(s.name_zh))
+            : [];
+      ({ rehydrateStudents, scopedPiiMaps } = setRehydrateScope(
+        scopeStudents,
+        tenantStudents,
+        piiMaps,
+        staffEntry,
+        { allowTenantFallback: !definitionQuery },
+      ));
+      const secureContext = buildRedactedServerContext(access, relevantStudents, piiMaps);
+
+      logPiiAudit('scope', {
+        action: 'chatbot',
+        matchedStudents: relevantStudents.map((s) => `${s.name_zh}(${s.class_name})`).join(', '),
+        rehydrateAliases: rehydrateStudents.map((s) => s._aiAlias).join(', '),
+      });
+
+      if (shouldUseDeterministicList(analysis)) {
+        const listResult = buildDeterministicListResult(
+          relevantStudents,
+          access,
+          analysis.filters || [],
+        );
+
+        logAiApi('deterministic_list', {
+          studentCount: relevantStudents.length,
+          userId: caller.id,
+          role: effectiveRole,
+          filterCount: (analysis.filters || []).length,
+        });
+
+        if (relevantStudents.length === 0) {
+          if (wantStream) {
+            beginSseResponse(res);
+            res.write(`data: ${JSON.stringify({ delta: listResult })}\n\n`);
+            res.write('data: [DONE]\n\n');
+            res.end();
+            return;
+          }
+          return res.json({ result: listResult });
+        }
+
+        listQueryMode = {
+          listResult,
+          redactedListForLlm: buildRedactedListResult(relevantStudents, access, analysis.filters || []),
+          studentCount: relevantStudents.length,
+          userMsg: redactedUserMsg,
+          effectiveRole,
+          conversationContext,
+        };
+        console.log(`[LLM] Deterministic list: ${relevantStudents.length} students`);
+      } else {
+        const studentContextBlock = analysis.needs_data
+          ? `以下是該用戶有權限查閱的學生資料：\n${secureContext || '無符合條件的學生資料。'}`
+          : '用戶此次查詢不需要具體學生資料。';
+
+        prompt = buildChatbotPrompt({
+          effectiveRole,
+          actualName: staffAlias,
+          accessDesc,
+          studentContextBlock,
+          userMsg: redactedUserMsg,
+          conversationContext,
+        });
+
+        logPiiAudit('outbound', {
+          action: 'chatbot',
+          outboundPrompt: prompt,
+        });
+      }
+    } else if (action === 'timeline_summary' && payload) {
+      const studentName = String(payload.student_name || '學生').trim();
+      piiMaps = buildAliasMaps({
+        students: [{ id: payload.student_id || 'timeline', name_zh: studentName }],
+      });
+      rehydrateStudents = attachAiAliases(
+        [{ id: payload.student_id || 'timeline', name_zh: studentName }],
+        piiMaps,
+      );
+      const alias = piiMaps.realToToken.get(studentName) || studentName;
+      const context = maskPhonesInText(redactText(payload.context || '', piiMaps));
+      prompt = buildTimelineSummaryPrompt({
+        studentName: alias,
+        context,
+      });
+
+      logPiiAudit('outbound', {
+        action: 'timeline_summary',
+        studentNameOriginal: studentName,
+        studentNameRedacted: alias,
+        outboundPrompt: prompt,
+      });
+    }
+
+    if (listQueryMode) {
+      const advicePrompt = buildListAdvicePrompt({
+        userMsg: listQueryMode.userMsg,
+        listResult: listQueryMode.redactedListForLlm || listQueryMode.listResult,
+        studentCount: listQueryMode.studentCount,
+        effectiveRole: listQueryMode.effectiveRole,
+        conversationContext: listQueryMode.conversationContext || '',
+      });
+
+      const adviceBody = buildChatCompletionBody({
+        model,
+        temperature: 0.25,
+        max_tokens: 350,
+        stream: wantStream,
+        messages: [
+          { role: 'system', content: CHATBOT_SYSTEM_MESSAGE },
+          { role: 'user', content: advicePrompt },
+        ],
+      });
+
+      const adviceMeta = { userId: caller.id, role: effectiveRole, action: 'chatbot', mode: 'deterministic_list' };
+
+      logPiiAudit('outbound', {
+        action: 'chatbot_list_advice',
+        outboundPrompt: advicePrompt,
+      });
+
+      if (wantStream) {
+        await streamListThenAdvice(res, {
+          baseUrl,
+          apiKey,
+          prefix: `${listQueryMode.listResult}\n\n`,
+          requestBody: adviceBody,
+          label: 'chatbot_list_advice',
+          meta: adviceMeta,
+          maps: scopedPiiMaps || piiMaps,
+          students: rehydrateStudents,
+          auditMeta: { action: 'chatbot_list_advice' },
+        });
+        return;
+      }
+
+      const adviceResult = await callChatCompletions({
+        baseUrl,
+        apiKey,
+        requestBody: { ...adviceBody, stream: false },
+        label: 'chatbot_list_advice',
+        meta: adviceMeta,
+      });
+
+      if (!adviceResult.ok) {
+        return res.json({ result: listQueryMode.listResult });
+      }
+
+      const rawAdvice = stripLlmThinking(adviceResult.data?.choices?.[0]?.message?.content ?? '');
+      const adviceText = normalizeAdviceSection(rawAdvice, scopedPiiMaps || piiMaps, rehydrateStudents);
+      logPiiAudit('inbound', {
+        action: 'chatbot_list_advice',
+        rawFromLlm: rawAdvice,
+        deliveredToClient: adviceText.trim(),
+      });
+      return res.json({ result: listQueryMode.listResult + adviceText });
+    }
+
+    if (!prompt) {
+      return res.status(400).json({ error: 'Valid action or prompt is required' });
+    }
+
+    const systemMessage = action === 'chatbot'
+      ? CHATBOT_SYSTEM_MESSAGE
+      : action === 'timeline_summary'
+        ? TIMELINE_SYSTEM_MESSAGE
+        : null;
+
+    const completionMessages = systemMessage
+      ? [{ role: 'system', content: systemMessage }, { role: 'user', content: prompt }]
+      : [{ role: 'user', content: prompt }];
+
+    const requestBody = buildChatCompletionBody({
+      model,
+      temperature: action === 'chatbot' ? 0.25 : action === 'timeline_summary' ? 0.35 : 0.3,
+      messages: completionMessages,
+      max_tokens: action === 'timeline_summary' ? 1400 : 3000,
+      stream: wantStream && !response_json_schema,
+      response_json_schema,
+    });
+
+    const completionMeta = {
+      userId: caller.id,
+      role: effectiveRole,
+      action: action || 'prompt',
+    };
+    const completionLabel = action === 'chatbot' ? 'chatbot_completion' : action === 'timeline_summary' ? 'timeline_summary' : 'llm_completion';
+
+    if (wantStream && !response_json_schema) {
+      await streamChatCompletionToClient(res, {
+        baseUrl,
+        apiKey,
+        requestBody,
+        label: completionLabel,
+        meta: completionMeta,
+        maps: scopedPiiMaps || piiMaps,
+        students: rehydrateStudents,
+        auditMeta: { action: completionLabel },
+      });
+      return;
+    }
+
+    const completionResult = await callChatCompletions({
+      baseUrl,
+      apiKey,
+      requestBody: { ...requestBody, stream: false },
+      label: completionLabel,
+      meta: completionMeta,
+    });
+
+    if (!completionResult.ok) {
+      throw new Error(completionResult.errorText);
+    }
+
+    const responseData = completionResult.data;
+    const message = responseData.choices?.[0]?.message ?? {};
+    let content = message.content ?? '';
+    content = stripLlmThinking(content);
+    const rawFromLlm = content;
+    if (scopedPiiMaps || piiMaps || rehydrateStudents.length) {
+      content = rehydrateForClient(content, scopedPiiMaps || piiMaps, rehydrateStudents);
+    }
+    if (scopedPiiMaps || piiMaps || rehydrateStudents.length) {
+      logPiiAudit('inbound', {
+        action: action || 'prompt',
+        rawFromLlm,
+        deliveredToClient: content,
+      });
+    }
+
+    let result = content;
+    if (response_json_schema) {
+        try {
+            result = JSON.parse(content);
+        } catch (e) {
+            console.error('Failed to parse JSON response:', content);
+            throw new Error('Invalid JSON response from LLM');
+        }
+    }
+
+    res.json({ result });
+  } catch (error) {
+    console.error('Server error invoking LLM:', error);
+    res.status(500).json({ error: error.message || 'Unknown error' });
+  }
+});
+
+// Admin: create user directly (no invite email)
+app.post('/api/admin/create-user', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader) return res.status(401).json({ error: '未授權：缺少令牌' });
+
+    const supabaseUrl = process.env.VITE_SUPABASE_URL;
+    const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY;
+    const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!supabaseUrl || !supabaseAnonKey || !supabaseServiceKey) {
+      return res.status(500).json({ error: '伺服器配置錯誤' });
+    }
+
+    const userClient = createClient(supabaseUrl, supabaseAnonKey, {
+      global: { headers: { Authorization: authHeader } },
+    });
+    const { data: { user: caller } } = await userClient.auth.getUser();
+    if (!caller) return res.status(401).json({ error: '未授權：無效令牌' });
+
+    const adminClient = createClient(supabaseUrl, supabaseServiceKey);
+    const { data: callerProfile } = await adminClient
+      .from('users').select('role').eq('auth_user_id', caller.id).maybeSingle();
+
+    // Also check by email as fallback (demo/seed users may not have auth_user_id linked)
+    let effectiveRole = callerProfile?.role;
+    if (!effectiveRole && caller.email) {
+      const { data: byEmail } = await adminClient
+        .from('users').select('role').eq('email', caller.email).maybeSingle();
+      effectiveRole = byEmail?.role;
+    }
+
+    const ADMIN_ROLES = ['admin', 'principal', 'vice_principal', 'assistant_principal'];
+    if (!effectiveRole || !ADMIN_ROLES.includes(effectiveRole)) {
+      return res.status(403).json({ error: '權限不足：只有管理員可以新增用戶' });
+    }
+
+    const { email, password, full_name, role, can_use_ai } = req.body;
+    if (!email || !password) return res.status(400).json({ error: '電郵和密碼為必填項' });
+    if (password.length < 6) return res.status(400).json({ error: '密碼長度至少為 6 個字元' });
+
+    const { data: authData, error: authError } = await adminClient.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      user_metadata: { full_name: full_name || email.split('@')[0], role: role || 'authenticated' },
+    });
+
+    if (authError) {
+      const msg = authError.message.includes('already been registered')
+        ? '此電郵已被註冊' : authError.message;
+      return res.status(400).json({ error: msg });
+    }
+
+    // Update the profile table for can_use_ai
+    await adminClient.from('users').update({ can_use_ai: can_use_ai !== false }).eq('auth_user_id', authData.user.id);
+
+    res.json({ success: true, user: { id: authData.user.id, email: authData.user.email } });
+  } catch (error) {
+    console.error('Create user error:', error);
+    res.status(500).json({ error: error.message || '建立用戶時發生錯誤' });
+  }
+});
+
+// Basic health check endpoint
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Serve frontend in production
+if (process.env.NODE_ENV === 'production') {
+  app.use(express.static(path.join(__dirname, 'dist')));
+
+  // Catch-all route to serve React app for any unknown routes (SPA routing)
+  app.get(/(.*)/, (req, res) => {
+    res.sendFile(path.join(__dirname, 'dist', 'index.html'));
+  });
+}
+
+const server = app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server is running on port ${PORT} (listening on all interfaces)`);
+});
+
+// Node's HTTP server defaults include a finite request timeout (e.g. 5 minutes).
+// LLM calls can exceed that; 0 disables these timeouts for long upstream waits.
+server.requestTimeout = 0;
+server.headersTimeout = 0;

@@ -1,0 +1,1 @@
+alter table public.students add column if not exists ai_timeline_summary text;
