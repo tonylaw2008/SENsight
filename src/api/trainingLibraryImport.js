@@ -77,3 +77,60 @@ export function buildImportLogCsv(log = [], errors = []) {
   }
   return lines.join('\n');
 }
+
+export async function exportTrainingLibrary({
+  scope = 'current',
+  type = '',
+  includeMediaPaths = false,
+}) {
+  const baseUrl = import.meta.env.VITE_API_URL || '';
+  const headers = await authHeaders();
+  delete headers['Content-Type'];
+  const query = new URLSearchParams({
+    scope,
+    ...(type ? { type } : {}),
+    ...(includeMediaPaths ? { includeMediaPaths: '1' } : {}),
+  });
+  const response = await fetch(`${baseUrl}/api/training-library/export?${query.toString()}`, {
+    method: 'GET',
+    headers,
+  });
+  if (!response.ok) throw new Error(await parseError(response));
+  return response.blob();
+}
+
+export async function listTrainingLibraryMedia(trainingItemId) {
+  const baseUrl = import.meta.env.VITE_API_URL || '';
+  const headers = await authHeaders();
+  delete headers['Content-Type'];
+  const response = await fetch(`${baseUrl}/api/training-library/media/${trainingItemId}`, {
+    method: 'GET',
+    headers,
+  });
+  if (!response.ok) throw new Error(await parseError(response));
+  const data = await response.json();
+  return data.items || [];
+}
+
+export async function createTrainingLibraryMedia(payload) {
+  const baseUrl = import.meta.env.VITE_API_URL || '';
+  const response = await fetch(`${baseUrl}/api/training-library/media`, {
+    method: 'POST',
+    headers: await authHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await parseError(response));
+  return response.json();
+}
+
+export async function deleteTrainingLibraryMedia(mediaId) {
+  const baseUrl = import.meta.env.VITE_API_URL || '';
+  const headers = await authHeaders();
+  delete headers['Content-Type'];
+  const response = await fetch(`${baseUrl}/api/training-library/media/${mediaId}`, {
+    method: 'DELETE',
+    headers,
+  });
+  if (!response.ok) throw new Error(await parseError(response));
+  return response.json();
+}

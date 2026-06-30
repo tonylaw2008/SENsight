@@ -3,6 +3,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { randomUUID } from 'crypto';
 import { createClient } from '@supabase/supabase-js';
 import {
   buildChatbotPrompt,
@@ -30,6 +31,7 @@ import {
 } from './lib/trainingLibraryImport.js';
 import { canEditTrainingLibraryType } from './lib/trainingLibraryRoles.js';
 import { translateTrainingFields, applyTranslation } from './lib/trainingLibraryTranslate.js';
+import XLSX from 'xlsx';
 
 const CHAT_USER_MSG_MAX = 100;
 const CHAT_HISTORY_MAX = 10;
@@ -291,6 +293,16 @@ function resolveEffectiveRole(actualRole, impersonateRole) {
     return impersonateRole;
   }
   return actualRole;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function normalizeItemKeyToUuid(itemKey, itemKeyMap) {
+  const raw = String(itemKey || '').trim();
+  if (!raw) return randomUUID();
+  if (UUID_RE.test(raw)) return raw;
+  if (!itemKeyMap.has(raw)) itemKeyMap.set(raw, randomUUID());
+  return itemKeyMap.get(raw);
 }
 
 async function makeTrainingTranslateFn({ baseUrl, apiKey, model, meta }) {
@@ -1565,7 +1577,7 @@ app.post('/api/training-library/import', async (req, res) => {
     const demoTenantId = userProfile?.role === 'demo_admin' ? caller.id : null;
     let existingQuery = adminClient
       .from('training_library')
-      .select('id, type, stage, title, language_code');
+      .select('id, item_id, type, stage, title, language_code');
     existingQuery = demoTenantId
       ? existingQuery.eq('demo_tenant_id', demoTenantId)
       : existingQuery.is('demo_tenant_id', null);
@@ -1626,6 +1638,7 @@ app.post('/api/training-library/import', async (req, res) => {
     let failed = 0;
     let skipped = 0;
     let updated = 0;
+    const itemKeyMap = new Map();
 
     for (const item of preview) {
       if (item.status !== 'ok') {
@@ -1633,7 +1646,7 @@ app.post('/api/training-library/import', async (req, res) => {
         log.push({
           lineStart: item.lineStart,
           type: item.type,
-          title: item.title || item.title_en,
+          title: item.title,
           status: 'failed',
           reason: item.issues?.join('；') || '驗證失敗',
         });
@@ -1644,14 +1657,19 @@ app.post('/api/training-library/import', async (req, res) => {
         log.push({
           lineStart: item.lineStart,
           type: item.type,
-          title: item.title || item.title_en,
+          title: item.title,
           status: 'skipped',
           reason: '重複項目已略過',
         });
         continue;
       }
 
-      const payload = recordToDbPayload(item, demoTenantId);
+      const item_id = item.existingItemId
+        || normalizeItemKeyToUuid(item.item_key, itemKeyMap);
+      const payload = {
+        ...recordToDbPayload(item, demoTenantId),
+        item_id,
+      };
       try {
         if (item.action === 'update' && item.existingId) {
           const { error: updateError } = await adminClient
@@ -1684,7 +1702,7 @@ app.post('/api/training-library/import', async (req, res) => {
         log.push({
           lineStart: item.lineStart,
           type: item.type,
-          title: item.title || item.title_en,
+          title: item.title,
           status: 'failed',
           reason: err.message || '寫入失敗',
         });
@@ -1704,13 +1722,204 @@ app.post('/api/training-library/import', async (req, res) => {
   }
 });
 
+// Case 47: export training_library rows (xlsx)
+app.get('/api/training-library/export', async (req, res) => {
+  try {
+    const auth = await authenticateStaffRequest(req);
+    if (auth.error) return res.status(auth.error.status).json({ error: auth.error.message });
+    const { caller, adminClient, userProfile, actualRole } = auth;
+
+    const scope = String(req.query.scope || 'current');
+    const type = String(req.query.type || '').trim();
+    const includeMediaPaths = String(req.query.includeMediaPaths || '') === '1';
+
+    const demoTenantId = userProfile?.role === 'demo_admin' ? caller.id : null;
+    let query = adminClient
+      .from('training_library')
+      .select('id, item_id, type, stage, stage_order, category, title, description, method, language_code')
+      .order('type', { ascending: true })
+      .order('stage_order', { ascending: true })
+      .order('title', { ascending: true });
+    query = demoTenantId ? query.eq('demo_tenant_id', demoTenantId) : query.is('demo_tenant_id', null);
+    if (scope === 'current' && type) query = query.eq('type', type);
+
+    const { data: rows, error } = await query;
+    if (error) return res.status(500).json({ error: error.message || '匯出失敗' });
+
+    const roleCanViewType = (t) => canEditTrainingLibraryType(actualRole, t) || ['admin', 'principal', 'vice_principal', 'assistant_principal', 'demo_admin'].includes(actualRole);
+    const filtered = (rows || []).filter((r) => roleCanViewType(r.type));
+    const ids = filtered.map((r) => r.id);
+    let mediaByItem = new Map();
+    if (ids.length > 0) {
+      const { data: mediaRows } = await adminClient
+        .from('training_library_media')
+        .select('training_item_id, file_name, storage_path')
+        .in('training_item_id', ids)
+        .order('sort_order', { ascending: true });
+      mediaByItem = (mediaRows || []).reduce((acc, m) => {
+        if (!acc.has(m.training_item_id)) acc.set(m.training_item_id, []);
+        acc.get(m.training_item_id).push(m);
+        return acc;
+      }, new Map());
+    }
+
+    const exportRows = filtered.map((r) => {
+      const media = mediaByItem.get(r.id) || [];
+      const out = {
+        item_key: r.item_id,
+        type: r.type,
+        stage: r.stage,
+        stage_order: r.stage_order,
+        category: r.category || '',
+        title: r.title,
+        description: r.description || '',
+        method: r.method || '',
+        language_code: r.language_code,
+        media_files: media.map((m) => m.file_name).join('; '),
+      };
+      if (includeMediaPaths) out.media_paths = media.map((m) => m.storage_path).join('; ');
+      return out;
+    });
+
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.json_to_sheet(exportRows);
+    XLSX.utils.book_append_sheet(wb, ws, '匯出資料');
+    const info = XLSX.utils.aoa_to_sheet([
+      ['欄位說明'],
+      ['每列為一種語言版本，language_code 僅支援 zh-HK / en-US。'],
+      ['item_key 為同一邏輯項目的分組鍵（對應 training_library.item_id）。'],
+    ]);
+    XLSX.utils.book_append_sheet(wb, info, '說明');
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+    const fileType = scope === 'current' && type ? type : 'all';
+    const yyyyMMdd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const downloadName = `訓練目標_${yyyyMMdd}_${fileType}.xlsx`;
+    const asciiDownloadName = `training_library_${yyyyMMdd}_${fileType}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${asciiDownloadName}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
+    );
+    return res.send(buffer);
+  } catch (err) {
+    console.error('training-library export error:', err);
+    return res.status(500).json({ error: err.message || '匯出失敗' });
+  }
+});
+
+// Case 43/44: media CRUD for training_library items
+app.get('/api/training-library/media/:trainingItemId', async (req, res) => {
+  try {
+    const auth = await authenticateStaffRequest(req);
+    if (auth.error) return res.status(auth.error.status).json({ error: auth.error.message });
+    const { adminClient, userProfile, caller } = auth;
+    const trainingItemId = String(req.params.trainingItemId || '').trim();
+    if (!trainingItemId) return res.status(400).json({ error: '缺少訓練項目 ID' });
+
+    const demoTenantId = userProfile?.role === 'demo_admin' ? caller.id : null;
+    let itemQ = adminClient.from('training_library').select('id').eq('id', trainingItemId);
+    itemQ = demoTenantId ? itemQ.eq('demo_tenant_id', demoTenantId) : itemQ.is('demo_tenant_id', null);
+    const { data: item } = await itemQ.maybeSingle();
+    if (!item) return res.status(404).json({ error: '找不到訓練項目' });
+
+    const { data, error } = await adminClient
+      .from('training_library_media')
+      .select('*')
+      .eq('training_item_id', trainingItemId)
+      .order('sort_order', { ascending: true })
+      .order('created_date', { ascending: false });
+    if (error) return res.status(500).json({ error: error.message || '載入媒體失敗' });
+    return res.json({ items: data || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || '載入媒體失敗' });
+  }
+});
+
+app.post('/api/training-library/media', async (req, res) => {
+  try {
+    const auth = await authenticateStaffRequest(req);
+    if (auth.error) return res.status(auth.error.status).json({ error: auth.error.message });
+    const { adminClient, actualRole } = auth;
+    const { training_item_id, file_name, storage_path, mime_type, file_size, media_kind, title, sort_order = 0 } = req.body || {};
+    if (!training_item_id || !file_name || !storage_path) {
+      return res.status(400).json({ error: '缺少必要欄位（training_item_id/file_name/storage_path）' });
+    }
+
+    const { data: item, error: itemError } = await adminClient
+      .from('training_library')
+      .select('id, type')
+      .eq('id', training_item_id)
+      .single();
+    if (itemError || !item) return res.status(404).json({ error: '找不到訓練項目' });
+    if (!canEditTrainingLibraryType(actualRole, item.type)) {
+      return res.status(403).json({ error: '您沒有上傳媒體的權限。' });
+    }
+
+    const { data, error } = await adminClient
+      .from('training_library_media')
+      .insert({
+        training_item_id,
+        file_name,
+        storage_path,
+        mime_type: mime_type || null,
+        file_size: file_size || null,
+        media_kind: media_kind || null,
+        title: title || null,
+        sort_order: Number(sort_order) || 0,
+      })
+      .select('*')
+      .single();
+    if (error) return res.status(500).json({ error: error.message || '新增媒體失敗' });
+    return res.json({ item: data });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || '新增媒體失敗' });
+  }
+});
+
+app.delete('/api/training-library/media/:mediaId', async (req, res) => {
+  try {
+    const auth = await authenticateStaffRequest(req);
+    if (auth.error) return res.status(auth.error.status).json({ error: auth.error.message });
+    const { adminClient, actualRole } = auth;
+    const mediaId = String(req.params.mediaId || '').trim();
+    if (!mediaId) return res.status(400).json({ error: '缺少媒體 ID' });
+
+    const { data: media, error: mediaErr } = await adminClient
+      .from('training_library_media')
+      .select('id, storage_path, training_item_id')
+      .eq('id', mediaId)
+      .single();
+    if (mediaErr || !media) return res.status(404).json({ error: '找不到媒體' });
+    const { data: item, error: itemError } = await adminClient
+      .from('training_library')
+      .select('type')
+      .eq('id', media.training_item_id)
+      .single();
+    if (itemError || !item) return res.status(404).json({ error: '找不到關聯訓練項目' });
+    const mediaType = item.type;
+    if (!canEditTrainingLibraryType(actualRole, mediaType)) {
+      return res.status(403).json({ error: '您沒有刪除媒體的權限。' });
+    }
+
+    if (media.storage_path) {
+      await adminClient.storage.from('documents').remove([media.storage_path]);
+    }
+    const { error: delErr } = await adminClient.from('training_library_media').delete().eq('id', mediaId);
+    if (delErr) return res.status(500).json({ error: delErr.message || '刪除媒體失敗' });
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || '刪除媒體失敗' });
+  }
+});
+
 // Basic health check endpoint
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
     aiFormValidateEnabled: isAiFormValidateEnabled(),
-    features: ['validate_5w1h', 'chatbot', 'timeline_summary', 'student_chatbot', 'training_library_import'],
+    features: ['validate_5w1h', 'chatbot', 'timeline_summary', 'student_chatbot', 'training_library_import', 'training_library_export', 'training_library_media'],
   });
 });
 

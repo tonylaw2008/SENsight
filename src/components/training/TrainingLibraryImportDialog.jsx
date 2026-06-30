@@ -9,7 +9,6 @@ import {
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
-import { Checkbox } from '@/components/ui/checkbox';
 import {
   Select,
   SelectContent,
@@ -26,7 +25,6 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
-import { ScrollArea } from '@/components/ui/scroll-area';
 import { parseTrainingImportFile } from '@/lib/trainingLibraryImportClient';
 import {
   previewTrainingLibraryImport,
@@ -217,11 +215,13 @@ export default function TrainingLibraryImportDialog({
                   </SelectContent>
                 </Select>
               </div>
-              <div className="flex items-end gap-2 pb-1">
-                <Checkbox
+              <div className="flex items-start gap-2 pb-1">
+                <input
                   id="translate-missing"
+                  type="checkbox"
+                  className="mt-1 h-4 w-4 rounded border border-primary accent-primary"
                   checked={translateMissing}
-                  onCheckedChange={(v) => setTranslateMissing(Boolean(v))}
+                  onChange={(e) => setTranslateMissing(e.target.checked)}
                 />
                 <Label htmlFor="translate-missing" className="cursor-pointer leading-snug">
                   自動 AI 翻譯缺失語言（僅 zh-HK / en-US）
@@ -245,7 +245,7 @@ export default function TrainingLibraryImportDialog({
               <Badge variant="secondary">更新 {preview.summary?.willUpdate ?? 0}</Badge>
               <Badge variant="secondary">略過 {preview.summary?.willSkip ?? 0}</Badge>
             </div>
-            <ScrollArea className="flex-1 border rounded-md max-h-[45vh]">
+            <div className="flex-1 border rounded-md max-h-[45vh] overflow-auto">
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -280,7 +280,7 @@ export default function TrainingLibraryImportDialog({
                   ))}
                 </TableBody>
               </Table>
-            </ScrollArea>
+            </div>
             {(preview.errors?.length ?? 0) > 0 && (
               <div className="text-xs text-red-700 bg-red-50 border border-red-100 rounded p-2 max-h-24 overflow-auto">
                 {preview.errors.map((e, i) => (

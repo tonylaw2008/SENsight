@@ -106,6 +106,22 @@ export default function StudentProfile() {
     enabled: !!effectiveStudent?.id,
   });
 
+  const trainingItemIds = [...new Set((studentGoals || []).map((g) => g.training_item_id).filter(Boolean))];
+  const { data: goalMedia = [] } = useQuery({
+    queryKey: ['training_library_media', trainingItemIds.join(',')],
+    queryFn: async () => {
+      if (!trainingItemIds.length) return [];
+      const { data, error } = await supabase
+        .from('training_library_media')
+        .select('id, training_item_id, file_name, storage_path, mime_type')
+        .in('training_item_id', trainingItemIds)
+        .order('sort_order', { ascending: true });
+      if (error) throw error;
+      return data || [];
+    },
+    enabled: trainingItemIds.length > 0,
+  });
+
   const queryClient = useQueryClient();
 
   const [activeTab, setActiveTab] = useState(LEGACY_TAB_REDIRECT[tabParam] || tabParam || 'overview');
@@ -265,6 +281,11 @@ export default function StudentProfile() {
 
   if (!effectiveStudent) return <div className="p-8 text-center text-muted-foreground">{studentId ? '載入中...' : '找不到學生資料，請從學生列表進入'}</div>;
   const data = isEditing ? editData : effectiveStudent;
+  const mediaByTrainingItemId = (goalMedia || []).reduce((acc, m) => {
+    if (!acc[m.training_item_id]) acc[m.training_item_id] = [];
+    acc[m.training_item_id].push(m);
+    return acc;
+  }, {});
 
   return (
     <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5">
@@ -574,6 +595,7 @@ export default function StudentProfile() {
         {canAccess('pt') && (
           <TabsContent value="pt" className="mt-4 space-y-5">
             <TherapySection type="PT" student={data} color="green" goals={studentGoals.filter(g => g.type === 'PT')} scores={goalScores} canEdit={canEditCategory('pt')}
+              mediaByTrainingItemId={mediaByTrainingItemId}
               overallGoal={effectiveStudent?.pt_goals || ''}
               onOverallGoalSave={(v) => updateStudentFieldMutation.mutate({ field: 'pt_goals', value: v })}
               onAddGoal={() => { setAddGoalForm({ type: 'PT', stage: '', item_id: '', custom_note: '', target_date: '', start_date: '' }); setShowAddGoal(true); }}
@@ -589,6 +611,7 @@ export default function StudentProfile() {
         {canAccess('ot') && (
           <TabsContent value="ot" className="mt-4 space-y-5">
             <TherapySection type="OT" student={data} color="purple" goals={studentGoals.filter(g => g.type === 'OT')} scores={goalScores} canEdit={canEditCategory('ot')}
+              mediaByTrainingItemId={mediaByTrainingItemId}
               overallGoal={effectiveStudent?.ot_goals || ''}
               onOverallGoalSave={(v) => updateStudentFieldMutation.mutate({ field: 'ot_goals', value: v })}
               onAddGoal={() => { setAddGoalForm({ type: 'OT', stage: '', item_id: '', custom_note: '', target_date: '', start_date: '' }); setShowAddGoal(true); }}
@@ -604,6 +627,7 @@ export default function StudentProfile() {
         {canAccess('st') && (
           <TabsContent value="st" className="mt-4 space-y-5">
             <TherapySection type="ST" student={data} color="orange" goals={studentGoals.filter(g => g.type === 'ST')} scores={goalScores} canEdit={canEditCategory('st')}
+              mediaByTrainingItemId={mediaByTrainingItemId}
               overallGoal={effectiveStudent?.st_goals || ''}
               onOverallGoalSave={(v) => updateStudentFieldMutation.mutate({ field: 'st_goals', value: v })}
               onAddGoal={() => { setAddGoalForm({ type: 'ST', stage: '', item_id: '', custom_note: '', target_date: '', start_date: '' }); setShowAddGoal(true); }}
@@ -623,6 +647,7 @@ export default function StudentProfile() {
               color={tab.color}
               goals={studentGoals.filter(g => g.type === tab.type || (tab.type === '遊戲治療' && g.type === '班主任訓練'))}
               scores={goalScores}
+              mediaByTrainingItemId={mediaByTrainingItemId}
               canEdit={canEditCategory(tab.permKey)}
               overallGoal={effectiveStudent?.[tab.goalField] || (tab.goalField === 'play_therapy_goals' ? effectiveStudent?.game_therapy_goals : '') || ''}
               onOverallGoalSave={(v) => updateStudentFieldMutation.mutate({ field: tab.goalField, value: v })}
@@ -1001,10 +1026,11 @@ function GoalStatusBadge({ status }) {
   );
 }
 
-function TherapySection({ type, student, color, goals = [], scores = [], canEdit = false, onAddGoal, onEditGoal, onScoreGoal, onStatusChange, onDeleteGoal, overallGoal = '', onOverallGoalSave = null }) {
+function TherapySection({ type, student, color, goals = [], scores = [], canEdit = false, onAddGoal, onEditGoal, onScoreGoal, onStatusChange, onDeleteGoal, overallGoal = '', onOverallGoalSave = null, mediaByTrainingItemId = {} }) {
   const [expandedGoal, setExpandedGoal] = useState(null);
   const [editingOverall, setEditingOverall] = useState(false);
   const [overallDraft, setOverallDraft] = useState(overallGoal);
+  const [detailGoal, setDetailGoal] = useState(null);
 
   React.useEffect(() => {
     if (!editingOverall) setOverallDraft(overallGoal);
@@ -1100,6 +1126,15 @@ function TherapySection({ type, student, color, goals = [], scores = [], canEdit
                           <span className="text-xs text-muted-foreground">未評分</span>
                         )}
 
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-2 text-xs"
+                          onClick={(e) => { e.stopPropagation(); setDetailGoal(goal); }}
+                        >
+                          Details
+                        </Button>
+
                         {/* Action dropdown */}
                         {canEdit && (
                           <DropdownMenu>
@@ -1194,6 +1229,45 @@ function TherapySection({ type, student, color, goals = [], scores = [], canEdit
           )}
         </CardContent>
       </Card>
+
+      <Dialog open={!!detailGoal} onOpenChange={(v) => !v && setDetailGoal(null)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>目標 Details</DialogTitle>
+          </DialogHeader>
+          {detailGoal && (
+            <div className="space-y-3">
+              <div className="text-sm">
+                <p className="font-medium">{detailGoal.title}</p>
+                <p className="text-muted-foreground mt-1">{detailGoal.stage}</p>
+                {detailGoal.custom_note && <p className="text-xs mt-2">{detailGoal.custom_note}</p>}
+              </div>
+              <div>
+                <p className="text-sm font-medium mb-1">媒體附件</p>
+                {(mediaByTrainingItemId[detailGoal.training_item_id] || []).length === 0 ? (
+                  <p className="text-xs text-muted-foreground">無附件</p>
+                ) : (
+                  <div className="space-y-1">
+                    {(mediaByTrainingItemId[detailGoal.training_item_id] || []).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className="w-full text-left text-xs underline text-primary truncate"
+                        onClick={() => {
+                          const { data } = supabase.storage.from('documents').getPublicUrl(m.storage_path);
+                          window.open(data.publicUrl, '_blank', 'noopener');
+                        }}
+                      >
+                        {m.file_name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
     </div>
   );

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { BookOpen, Plus, Edit, Trash2, ChevronDown, ChevronRight, Save, Upload, Download } from 'lucide-react';
+import { BookOpen, Plus, Edit, Trash2, ChevronDown, ChevronRight, Save, Upload, Download, Languages, FileOutput } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -13,8 +13,10 @@ import { useAuth } from '@/lib/AuthContext';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { TrainingLibraryItem } from '@/api/entities';
 import { ALL_GOAL_TYPES, EXTENDED_THERAPY_TABS } from '@/lib/therapyTypes';
-import { DEFAULT_TRAINING_LIBRARY_LANGUAGE } from '@/lib/trainingLibraryLanguages';
+import { DEFAULT_TRAINING_LIBRARY_LANGUAGE, TRAINING_LIBRARY_LANGUAGE_CODES, TRAINING_LIBRARY_LANGUAGE_LABELS } from '@/lib/trainingLibraryLanguages';
 import TrainingLibraryImportDialog from '@/components/training/TrainingLibraryImportDialog';
+import TrainingLibraryMediaDialog from '@/components/training/TrainingLibraryMediaDialog';
+import { exportTrainingLibrary } from '@/api/trainingLibraryImport';
 
 const TYPE_COLORS = {
   PT: 'bg-green-100 text-green-700 border-green-200',
@@ -61,11 +63,15 @@ export default function TrainingLibrary() {
   const [editItem, setEditItem] = useState(null);
   const [isNew, setIsNew] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [mediaOpen, setMediaOpen] = useState(false);
+  const [mediaTargetItem, setMediaTargetItem] = useState(null);
+  const [activeLanguage, setActiveLanguage] = useState(DEFAULT_TRAINING_LIBRARY_LANGUAGE);
+  const [editOriginalLanguage, setEditOriginalLanguage] = useState(null);
 
   const isAdmin = ['admin', 'principal', 'vice_principal', 'assistant_principal'].includes(currentRole);
   const canEditType = (type) => CAN_EDIT[type]?.includes(currentRole);
 
-  const itemsOfType = library.filter(i => i.type === activeType);
+  const itemsOfType = library.filter(i => i.type === activeType && (i.language_code || DEFAULT_TRAINING_LIBRARY_LANGUAGE) === activeLanguage);
   // Group by stage
   const stages = [...new Set(itemsOfType.map(i => i.stage))].sort((a, b) => {
     const aOrder = itemsOfType.find(i => i.stage === a)?.stage_order || 99;
@@ -76,11 +82,21 @@ export default function TrainingLibrary() {
   const toggleStage = (stage) => setExpandedStages(prev => ({ ...prev, [stage]: !prev[stage] }));
 
   const openNew = () => {
-    setEditItem({ ...BLANK_ITEM, type: activeType });
+    setEditOriginalLanguage(null);
+    setEditItem({ ...BLANK_ITEM, type: activeType, language_code: activeLanguage });
     setIsNew(true);
   };
-  const openEdit = (item) => { setEditItem({ ...item }); setIsNew(false); };
-  const closeEdit = () => { setEditItem(null); setIsNew(false); };
+  const openEdit = (item) => {
+    const lang = item.language_code || DEFAULT_TRAINING_LIBRARY_LANGUAGE;
+    setEditOriginalLanguage(lang);
+    setEditItem({ ...item, language_code: lang });
+    setIsNew(false);
+  };
+  const closeEdit = () => {
+    setEditItem(null);
+    setIsNew(false);
+    setEditOriginalLanguage(null);
+  };
 
   const saveMutation = useMutation({
     mutationFn: (item) => {
@@ -101,12 +117,26 @@ export default function TrainingLibrary() {
   });
 
   const saveItem = () => {
-    if (!editItem.title || !editItem.stage) return;
+    if (!editItem.title || !editItem.stage || !editItem.language_code) return;
     saveMutation.mutate(editItem);
   };
 
   const deleteItem = (id) => {
     if (confirm('確定刪除此訓練項目？')) deleteMutation.mutate(id);
+  };
+
+  const onExport = async () => {
+    try {
+      const blob = await exportTrainingLibrary({ scope: 'current', type: activeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `訓練目標_${activeType}.xlsx`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      alert(err.message || '匯出失敗');
+    }
   };
 
   return (
@@ -120,7 +150,18 @@ export default function TrainingLibrary() {
           </div>
         </div>
         {canEditType(activeType) && (
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-2 items-center">
+            <Select value={activeLanguage} onValueChange={setActiveLanguage}>
+              <SelectTrigger className="w-[150px] h-9">
+                <Languages className="w-4 h-4 mr-1" />
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {TRAINING_LIBRARY_LANGUAGE_CODES.map((lang) => (
+                  <SelectItem key={lang} value={lang}>{TRAINING_LIBRARY_LANGUAGE_LABELS[lang]}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             <Button variant="outline" className="gap-2" asChild>
               <a href="/templates/training_library_import_template.xlsx" download>
                 <Download className="w-4 h-4" /> 導入模版
@@ -128,6 +169,9 @@ export default function TrainingLibrary() {
             </Button>
             <Button variant="outline" className="gap-2" onClick={() => setImportOpen(true)}>
               <Upload className="w-4 h-4" /> 批量導入
+            </Button>
+            <Button variant="outline" className="gap-2" onClick={onExport}>
+              <FileOutput className="w-4 h-4" /> 匯出
             </Button>
             <Button onClick={openNew} className="gap-2">
               <Plus className="w-4 h-4" /> 新增項目
@@ -191,7 +235,17 @@ export default function TrainingLibrary() {
                           <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-1.5 mt-2">{cat}</p>
                           <div className="space-y-1.5">
                             {items.filter(i => i.category === cat).map(item => (
-                              <ItemRow key={item.id} item={item} canEdit={canEditType(type)} onEdit={openEdit} onDelete={deleteItem} />
+                              <ItemRow
+                                key={item.id}
+                                item={item}
+                                canEdit={canEditType(type)}
+                                onEdit={openEdit}
+                                onDelete={deleteItem}
+                                onUploadMedia={(target) => {
+                                  setMediaTargetItem(target);
+                                  setMediaOpen(true);
+                                }}
+                              />
                             ))}
                           </div>
                         </div>
@@ -200,7 +254,17 @@ export default function TrainingLibrary() {
                       {uncatItems.length > 0 && (
                         <div className="space-y-1.5 mt-2">
                           {uncatItems.map(item => (
-                            <ItemRow key={item.id} item={item} canEdit={canEditType(type)} onEdit={openEdit} onDelete={deleteItem} />
+                            <ItemRow
+                              key={item.id}
+                              item={item}
+                              canEdit={canEditType(type)}
+                              onEdit={openEdit}
+                              onDelete={deleteItem}
+                              onUploadMedia={(target) => {
+                                setMediaTargetItem(target);
+                                setMediaOpen(true);
+                              }}
+                            />
                           ))}
                         </div>
                       )}
@@ -236,6 +300,41 @@ export default function TrainingLibrary() {
                   <Input type="number" min={1} value={editItem.stage_order} onChange={e => setEditItem(p => ({ ...p, stage_order: Number(e.target.value) }))} className="h-9" />
                 </div>
               </div>
+              {isNew ? (
+                <div>
+                  <label className="text-xs font-medium text-muted-foreground mb-1 block">選擇語言版本 *</label>
+                  <Select value={editItem.language_code || DEFAULT_TRAINING_LIBRARY_LANGUAGE} onValueChange={v => setEditItem(p => ({ ...p, language_code: v }))}>
+                    <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {TRAINING_LIBRARY_LANGUAGE_CODES.map((lang) => (
+                        <SelectItem key={lang} value={lang}>{TRAINING_LIBRARY_LANGUAGE_LABELS[lang]}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              ) : (
+                <div className="rounded-md border bg-muted/30 px-3 py-2.5 space-y-2">
+                  <p className="text-xs text-muted-foreground">
+                    目前語言版本：
+                    <span className="ml-1 font-medium text-foreground">
+                      {TRAINING_LIBRARY_LANGUAGE_LABELS[editOriginalLanguage || DEFAULT_TRAINING_LIBRARY_LANGUAGE]}
+                    </span>
+                    <span className="ml-1 text-muted-foreground">({editOriginalLanguage || DEFAULT_TRAINING_LIBRARY_LANGUAGE})</span>
+                  </p>
+                  <div>
+                    <label className="text-xs font-medium text-muted-foreground mb-1 block">撤換語言版本</label>
+                    <Select value={editItem.language_code || DEFAULT_TRAINING_LIBRARY_LANGUAGE} onValueChange={v => setEditItem(p => ({ ...p, language_code: v }))}>
+                      <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {TRAINING_LIBRARY_LANGUAGE_CODES.map((lang) => (
+                          <SelectItem key={lang} value={lang}>{TRAINING_LIBRARY_LANGUAGE_LABELS[lang]}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <p className="text-[11px] text-muted-foreground mt-1">僅在需要將此筆紀錄改掛至另一語言版本時才變更。</p>
+                  </div>
+                </div>
+              )}
               <div>
                 <label className="text-xs font-medium text-muted-foreground mb-1 block">發展階段 *</label>
                 <Input value={editItem.stage} onChange={e => setEditItem(p => ({ ...p, stage: e.target.value }))} placeholder="如：第一階段 / 基礎能力建立期" className="h-9" />
@@ -258,7 +357,7 @@ export default function TrainingLibrary() {
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <Button variant="outline" onClick={closeEdit}>取消</Button>
-                <Button onClick={saveItem} disabled={!editItem.title || !editItem.stage}>
+                <Button onClick={saveItem} disabled={!editItem.title || !editItem.stage || !editItem.language_code}>
                   <Save className="w-4 h-4 mr-1.5" /> 儲存
                 </Button>
               </div>
@@ -273,11 +372,20 @@ export default function TrainingLibrary() {
         impersonateRole={currentRole}
         onSuccess={() => queryClient.invalidateQueries({ queryKey: ['training_library'] })}
       />
+      <TrainingLibraryMediaDialog
+        open={mediaOpen}
+        onOpenChange={(v) => {
+          setMediaOpen(v);
+          if (!v) setMediaTargetItem(null);
+        }}
+        trainingItem={mediaTargetItem}
+        canEdit={mediaTargetItem ? canEditType(mediaTargetItem.type) : false}
+      />
     </div>
   );
 }
 
-function ItemRow({ item, canEdit, onEdit, onDelete }) {
+function ItemRow({ item, canEdit, onEdit, onDelete, onUploadMedia }) {
   const [showDetail, setShowDetail] = useState(false);
   return (
     <div className="border rounded-lg px-3 py-2.5 bg-card hover:bg-muted/20 transition-colors">
@@ -296,6 +404,18 @@ function ItemRow({ item, canEdit, onEdit, onDelete }) {
         </div>
         {canEdit && (
           <div className="flex gap-1 flex-shrink-0">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7"
+              title="upload item training goal media"
+              onClick={(e) => {
+                e.stopPropagation();
+                onUploadMedia?.(item);
+              }}
+            >
+              <Upload className="w-3.5 h-3.5" />
+            </Button>
             <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => onEdit(item)}>
               <Edit className="w-3.5 h-3.5" />
             </Button>
