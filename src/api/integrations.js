@@ -27,11 +27,30 @@ async function getLlmAuthHeaders() {
   return headers;
 }
 
-export async function invokeLLM({ prompt, action, payload, response_json_schema, stream = false, onDelta }) {
+async function parseHttpError(response) {
+  const raw = await response.text();
+  if (!raw) {
+    if (response.status >= 500) {
+      return '後端 API 無法連線或發生內部錯誤。請執行 `npm run dev`（或 `npm run dev:api`），並查看 API 終端機的錯誤訊息。';
+    }
+    if (response.status === 401) return '登入已過期，請重新登入後再試。';
+    if (response.status === 403) return '您沒有使用 AI 功能的權限。';
+    return `請求失敗（HTTP ${response.status}）`;
+  }
   try {
-    const baseUrl = import.meta.env.VITE_API_URL || '';
-    const headers = await getLlmAuthHeaders();
+    const data = JSON.parse(raw);
+    if (data?.error) return data.error;
+  } catch {
+    // not JSON
+  }
+  return `Server returned ${response.status}: ${raw}`;
+}
 
+export async function invokeLLM({ prompt, action, payload, response_json_schema, stream = false, onDelta }) {
+  const baseUrl = import.meta.env.VITE_API_URL || '';
+  const headers = await getLlmAuthHeaders();
+
+  try {
     if (stream && onDelta) {
       const response = await fetch(`${baseUrl}/api/llm`, {
         method: 'POST',
@@ -40,7 +59,7 @@ export async function invokeLLM({ prompt, action, payload, response_json_schema,
       });
 
       if (!response.ok) {
-        throw new Error(`Server returned ${response.status}: ${await response.text()}`);
+        throw new Error(await parseHttpError(response));
       }
 
       const reader = response.body.getReader();
@@ -95,12 +114,15 @@ export async function invokeLLM({ prompt, action, payload, response_json_schema,
     });
 
     if (!response.ok) {
-      throw new Error(`Server returned ${response.status}: ${await response.text()}`);
+      throw new Error(await parseHttpError(response));
     }
 
     const data = await response.json();
     return data.result !== undefined ? data.result : data;
   } catch (error) {
+    if (error?.name === 'TypeError' && /fetch|network|Failed to fetch/i.test(error.message || '')) {
+      throw new Error('後端 API 無法連線。請在專案目錄執行 `npm run dev` 或 `npm run dev:api`，確認 port 4000 有在運行。');
+    }
     console.error('Error invoking LLM from server:', error);
     throw error;
   }

@@ -1,6 +1,6 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { ArrowLeft, AlertTriangle, CheckCircle, Edit, Save, X, Target, Camera, Loader2, Plus, Star, ChevronDown, ChevronUp, Clock, Pause, Trash2, MoreHorizontal } from 'lucide-react';
+import { ArrowLeft, AlertTriangle, CheckCircle, Edit, Save, X, Target, Camera, Loader2, Plus, Star, ChevronDown, ChevronUp, Clock, Pause, Trash2, MoreHorizontal, MessageSquare } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -20,6 +20,23 @@ import TimelineView from '@/components/students/TimelineView';
 import MedicalRecord from '@/components/students/MedicalRecord';
 import PersonalInfo from '@/components/students/PersonalInfo';
 import MilestoneTracker from '@/components/students/MilestoneTracker';
+import StudentChatPanel from '@/components/students/StudentChatPanel';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { useAuth } from '@/lib/AuthContext';
+import FiveWOneHInput from '@/components/forms/FiveWOneHInput';
+import {
+  emptyW5h1hFields,
+  isAiFormValidateEnabled,
+  gateW5h1hSubmit,
+  buildW5h1hPayload,
+} from '@/lib/fiveWOneH';
+import {
+  EXTENDED_THERAPY_TABS,
+  expandLegacyCategories,
+  buildOverviewTherapyRows,
+  ALL_GOAL_TYPES,
+  LEGACY_TAB_REDIRECT,
+} from '@/lib/therapyTypes';
 
 const DISABILITY_COLORS = {
   'PD (肢體殘障)': 'bg-blue-100 text-blue-700 border-blue-200',
@@ -31,19 +48,19 @@ const DISABILITY_COLORS = {
 };
 
 const ROLE_ACCESS = {
-  principal: ['basic', 'medical', 'pt', 'ot', 'st', 'social', 'academic', 'transport', 'game_therapy'],
-  vice_principal: ['basic', 'medical', 'pt', 'ot', 'st', 'social', 'academic', 'transport', 'game_therapy'],
-  assistant_principal: ['basic', 'medical', 'pt', 'ot', 'st', 'social', 'academic', 'transport', 'game_therapy'],
-  class_teacher: ['basic', 'medical', 'pt', 'ot', 'st', 'academic', 'transport', 'game_therapy'],
-  subject_teacher: ['basic', 'medical', 'pt', 'ot', 'st', 'academic'],
-  pt: ['basic', 'medical', 'pt', 'academic'],
-  ot: ['basic', 'medical', 'ot', 'academic'],
-  st: ['basic', 'medical', 'st', 'academic'],
-  social_worker: ['basic', 'medical', 'social'],
+  principal: expandLegacyCategories(['basic', 'medical', 'pt', 'ot', 'st', 'social', 'academic', 'transport', 'game_therapy']),
+  vice_principal: expandLegacyCategories(['basic', 'medical', 'pt', 'ot', 'st', 'social', 'academic', 'transport', 'game_therapy']),
+  assistant_principal: expandLegacyCategories(['basic', 'medical', 'pt', 'ot', 'st', 'social', 'academic', 'transport', 'game_therapy']),
+  class_teacher: expandLegacyCategories(['basic', 'medical', 'pt', 'ot', 'st', 'academic', 'transport', 'game_therapy']),
+  subject_teacher: ['basic', 'medical', 'pt', 'ot', 'st', 'academic', 'subjects'],
+  pt: ['basic', 'medical', 'pt', 'academic', 'play_therapy'],
+  ot: ['basic', 'medical', 'ot', 'academic', 'play_therapy'],
+  st: ['basic', 'medical', 'st', 'academic', 'play_therapy'],
+  social_worker: ['basic', 'medical', 'social', 'emotion_therapy', 'behavior_therapy'],
   ta: ['basic', 'medical', 'academic', 'transport'],
   janitor: ['basic', 'transport'],
-  subject_head: ['basic', 'medical', 'pt', 'ot', 'st', 'academic', 'game_therapy'],
-  admin: ['basic', 'medical', 'pt', 'ot', 'st', 'social', 'academic', 'transport', 'behavior', 'game_therapy'],
+  subject_head: expandLegacyCategories(['basic', 'medical', 'pt', 'ot', 'st', 'academic', 'game_therapy', 'subjects']),
+  admin: expandLegacyCategories(['basic', 'medical', 'pt', 'ot', 'st', 'social', 'academic', 'transport', 'behavior', 'game_therapy', 'subjects']),
 };
 
 export default function StudentProfile() {
@@ -51,6 +68,9 @@ export default function StudentProfile() {
   const navigate = useNavigate();
   const params = new URLSearchParams(location.search);
   const studentId = params.get('id');
+  const tabParam = params.get('tab');
+  const openParam = params.get('open');
+  const typeParam = params.get('type');
   const { allStudents } = useStudents();
   const originalStudent = allStudents.find(s => s.id === studentId);
   const [student, setStudent] = useState(null);
@@ -61,6 +81,9 @@ export default function StudentProfile() {
   const fileInputRef = useRef(null);
   const effectiveStudent = student || originalStudent;
   const { currentRole, userName } = useDemoUser();
+  const { user } = useAuth();
+  const canUseAi = user?.profile?.can_use_ai !== false;
+  const [chatOpen, setChatOpen] = useState(false);
 
   const { data: rolePermissionsDb = [] } = useQuery({
     queryKey: ['role_permissions'],
@@ -85,13 +108,25 @@ export default function StudentProfile() {
 
   const queryClient = useQueryClient();
 
-  const [activeTab, setActiveTab] = useState('overview');
+  const [activeTab, setActiveTab] = useState(LEGACY_TAB_REDIRECT[tabParam] || tabParam || 'overview');
+
+  useEffect(() => {
+    if (tabParam) setActiveTab(LEGACY_TAB_REDIRECT[tabParam] || tabParam);
+  }, [tabParam]);
+
+  const openMilestoneDialog = tabParam === 'milestones' && openParam === 'milestone';
+  const openRatingDialog = tabParam === 'timeline' && openParam === 'rating';
 
   const [showAddGoal, setShowAddGoal] = useState(false);
   const [showScoreDialog, setShowScoreDialog] = useState(null);
   const [showEditGoal, setShowEditGoal] = useState(null);
   const [editGoalForm, setEditGoalForm] = useState({ custom_note: '', target_date: '', start_date: '' });
   const [scoreForm, setScoreForm] = useState({ score: 3, note: '', period: '' });
+  const [scoreW5h1h, setScoreW5h1h] = useState(emptyW5h1hFields);
+  const [scoreAiText, setScoreAiText] = useState('');
+  const [scoreW5h1hError, setScoreW5h1hError] = useState('');
+  const [scoreSubmitting, setScoreSubmitting] = useState(false);
+  const aiFormMode = isAiFormValidateEnabled();
   const [addGoalForm, setAddGoalForm] = useState({ type: 'PT', stage: '', item_id: '', custom_note: '', target_date: '', start_date: '' });
 
   const { data: TRAINING_LIBRARY = [] } = useQuery({ queryKey: ['training_library'], queryFn: () => TrainingLibraryItem.list() });
@@ -127,9 +162,10 @@ export default function StudentProfile() {
   const getAccessibleCategories = () => {
     const roleRow = rolePermissionsDb.find(r => r.role === currentRole);
     if (roleRow && roleRow.permissions) {
-      return Object.entries(roleRow.permissions)
+      const cats = Object.entries(roleRow.permissions)
         .filter(([key, perm]) => perm[0] === 1)
         .map(([key]) => key);
+      return expandLegacyCategories(cats);
     }
     return ROLE_ACCESS[currentRole] || ROLE_ACCESS.ta;
   };
@@ -148,12 +184,14 @@ export default function StudentProfile() {
   const canAccess = (cat) => accessibleCategories.includes(cat);
   const canEditCategory = (cat) => {
     const roleRow = rolePermissionsDb.find(r => r.role === currentRole);
-    if (roleRow && roleRow.permissions && roleRow.permissions[cat] !== undefined) {
-      return roleRow.permissions[cat]?.[1] === 1;
+    const permKeys = cat === 'play_therapy' ? ['play_therapy', 'game_therapy'] : [cat];
+    if (roleRow && roleRow.permissions) {
+      for (const key of permKeys) {
+        if (roleRow.permissions[key]?.[1] === 1) return true;
+      }
+      if (roleRow.permissions[cat] !== undefined) return false;
     }
-    // Fallback if specific permission is missing from DB JSON or roleRow is missing
     const defaultEditable = {
-      game_therapy: ['class_teacher', 'admin', 'principal', 'vice_principal', 'assistant_principal'],
       pt: ['admin', 'principal', 'vice_principal', 'assistant_principal', 'pt'],
       ot: ['admin', 'principal', 'vice_principal', 'assistant_principal', 'ot'],
       st: ['admin', 'principal', 'vice_principal', 'assistant_principal', 'st'],
@@ -162,9 +200,14 @@ export default function StudentProfile() {
       social: ['social_worker', 'admin', 'principal', 'vice_principal', 'assistant_principal'],
       academic: ['class_teacher', 'subject_teacher', 'admin', 'principal', 'vice_principal', 'assistant_principal'],
       transport: ['class_teacher', 'admin', 'principal', 'vice_principal', 'assistant_principal'],
-      learning: ['class_teacher', 'admin', 'principal', 'vice_principal', 'assistant_principal']
+      learning: ['class_teacher', 'admin', 'principal', 'vice_principal', 'assistant_principal'],
+      ...Object.fromEntries(EXTENDED_THERAPY_TABS.map((t) => [t.permKey, t.canEditRoles])),
+      game_therapy: ['class_teacher', 'admin', 'principal', 'vice_principal', 'assistant_principal'],
     };
-    return (defaultEditable[cat] || ['admin']).includes(currentRole);
+    for (const key of permKeys) {
+      if ((defaultEditable[key] || ['admin']).includes(currentRole)) return true;
+    }
+    return false;
   };
   const startEdit = () => {
     setEditData({ ...effectiveStudent });
@@ -327,12 +370,34 @@ export default function StudentProfile() {
           {canAccess('pt') && <TabsTrigger value="pt">PT 物理治療</TabsTrigger>}
           {canAccess('ot') && <TabsTrigger value="ot">OT 職業治療</TabsTrigger>}
           {canAccess('st') && <TabsTrigger value="st">ST 言語治療</TabsTrigger>}
-          {canAccess('game_therapy') && <TabsTrigger value="game_therapy">班主任訓練</TabsTrigger>}
+          {EXTENDED_THERAPY_TABS.filter((t) => canAccess(t.permKey)).map((t) => (
+            <TabsTrigger key={t.tabValue} value={t.tabValue}>{t.label}</TabsTrigger>
+          ))}
           {canAccess('social') && <TabsTrigger value="social">社工</TabsTrigger>}
           {canAccess('academic') && <TabsTrigger value="academic">學業行為</TabsTrigger>}
           {canAccess('transport') && <TabsTrigger value="transport">交通安全</TabsTrigger>}
           {canAccess('learning') && <TabsTrigger value="milestones">里程碑</TabsTrigger>}
           {canAccess('learning') && <TabsTrigger value="timeline">成長軌跡</TabsTrigger>}
+          {canUseAi && effectiveStudent && (
+            <TooltipProvider delayDuration={300}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 px-3 gap-1.5 shrink-0 text-sm font-medium"
+                    onClick={() => setChatOpen(true)}
+                    aria-label="當前學生 Chatbot"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    Chatbot
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">當前學生 Chatbot</TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          )}
         </TabsList>
 
         {/* Overview */}
@@ -432,13 +497,8 @@ export default function StudentProfile() {
             </CardHeader>
             <CardContent className="p-0">
               <div className="divide-y">
-                {[
-                  { type: 'PT', label: 'PT 物理治療', color: 'bg-green-500', textColor: 'text-green-600', access: 'pt', goalField: 'pt_goals' },
-                  { type: 'OT', label: 'OT 職業治療', color: 'bg-purple-500', textColor: 'text-purple-600', access: 'ot', goalField: 'ot_goals' },
-                  { type: 'ST', label: 'ST 言語治療', color: 'bg-orange-500', textColor: 'text-orange-600', access: 'st', goalField: 'st_goals' },
-                  { type: '班主任訓練', label: '班主任訓練', color: 'bg-blue-500', textColor: 'text-blue-600', access: 'game_therapy', goalField: 'game_therapy_goals' },
-                ].filter(t => canAccess(t.access)).map(t => {
-                  const typeGoals = studentGoals.filter(g => g.type === t.type);
+                {buildOverviewTherapyRows().filter(t => canAccess(t.access)).map(t => {
+                  const typeGoals = studentGoals.filter(g => g.type === t.type || (t.type === '遊戲治療' && g.type === '班主任訓練'));
                   const activeCount = typeGoals.filter(g => g.status === '進行中').length;
                   const achievedCount = typeGoals.filter(g => g.status === '已達成').length;
                   const typeGoalIds = new Set(typeGoals.map(g => g.id));
@@ -460,14 +520,14 @@ export default function StudentProfile() {
                             </span>
                           )}
                         </div>
-                        {effectiveStudent?.[t.goalField] && (
-                          <p className="text-xs mt-0.5 truncate">{effectiveStudent[t.goalField]}</p>
+                        {(effectiveStudent?.[t.goalField] || (t.goalField === 'play_therapy_goals' ? effectiveStudent?.game_therapy_goals : null)) && (
+                          <p className="text-xs mt-0.5 truncate">{effectiveStudent[t.goalField] || effectiveStudent?.game_therapy_goals}</p>
                         )}
                         {latestScore ? (
                           <p className="text-xs text-muted-foreground mt-0.5 truncate">最新評分：{latestGoal.title}</p>
                         ) : latestGoal ? (
                           <p className="text-xs text-muted-foreground mt-0.5 truncate">最新目標：{latestGoal.title}</p>
-                        ) : !effectiveStudent?.[t.goalField] ? (
+                        ) : !(effectiveStudent?.[t.goalField] || (t.goalField === 'play_therapy_goals' && effectiveStudent?.game_therapy_goals)) ? (
                           <p className="text-xs text-muted-foreground mt-0.5">尚無目標</p>
                         ) : null}
                       </div>
@@ -555,19 +615,25 @@ export default function StudentProfile() {
           </TabsContent>
         )}
 
-        {/* 班主任訓練 */}
-        {canAccess('game_therapy') && (
-          <TabsContent value="game_therapy" className="mt-4 space-y-5">
-            <TherapySection type="班主任訓練" student={data} color="blue" goals={studentGoals.filter(g => g.type === '班主任訓練')} scores={goalScores} canEdit={canEditCategory('game_therapy')}
-              overallGoal={effectiveStudent?.game_therapy_goals || ''}
-              onOverallGoalSave={(v) => updateStudentFieldMutation.mutate({ field: 'game_therapy_goals', value: v })}
-              onAddGoal={() => { setAddGoalForm({ type: '班主任訓練', stage: '', item_id: '', custom_note: '', target_date: '', start_date: '' }); setShowAddGoal(true); }}
+        {EXTENDED_THERAPY_TABS.filter((tab) => canAccess(tab.permKey)).map((tab) => (
+          <TabsContent key={tab.tabValue} value={tab.tabValue} className="mt-4 space-y-5">
+            <TherapySection
+              type={tab.type}
+              student={data}
+              color={tab.color}
+              goals={studentGoals.filter(g => g.type === tab.type || (tab.type === '遊戲治療' && g.type === '班主任訓練'))}
+              scores={goalScores}
+              canEdit={canEditCategory(tab.permKey)}
+              overallGoal={effectiveStudent?.[tab.goalField] || (tab.goalField === 'play_therapy_goals' ? effectiveStudent?.game_therapy_goals : '') || ''}
+              onOverallGoalSave={(v) => updateStudentFieldMutation.mutate({ field: tab.goalField, value: v })}
+              onAddGoal={() => { setAddGoalForm({ type: tab.type, stage: '', item_id: '', custom_note: '', target_date: '', start_date: '' }); setShowAddGoal(true); }}
               onEditGoal={(goal) => { setShowEditGoal(goal.id); setEditGoalForm({ custom_note: goal.custom_note || '', target_date: goal.target_date || '', start_date: goal.start_date || '' }); }}
               onScoreGoal={(goalId) => { setShowScoreDialog(goalId); setScoreForm({ score: 3, note: '', period: '' }); }}
               onStatusChange={(goalId, status) => updateGoalMutation.mutate({ id: goalId, fields: { status } })}
-              onDeleteGoal={(goalId) => deleteGoalMutation.mutate(goalId)} />
+              onDeleteGoal={(goalId) => deleteGoalMutation.mutate(goalId)}
+            />
           </TabsContent>
-        )}
+        ))}
 
         {/* Social Work */}
         {canAccess('social') && (
@@ -655,19 +721,34 @@ export default function StudentProfile() {
         {/* Milestones */}
         {canAccess('learning') && (
           <TabsContent value="milestones" className="mt-4">
-            <MilestoneTracker studentId={data.id} studentName={data.name_zh} />
+            <MilestoneTracker
+              studentId={data.id}
+              studentName={data.name_zh}
+              initialOpen={openMilestoneDialog}
+            />
           </TabsContent>
         )}
 
         {/* Timeline */}
         {canAccess('learning') && (
           <TabsContent value="timeline" className="mt-4">
-            <TimelineView student={data} editableTypes={
-              ['pt', 'ot', 'st', 'game_therapy'].filter(c => canEditCategory(c))
-            } />
+            <TimelineView
+              student={data}
+              editableTypes={['pt', 'ot', 'st', ...EXTENDED_THERAPY_TABS.map((t) => t.permKey)].filter(c => canEditCategory(c))}
+              initialOpenRating={openRatingDialog}
+              initialRatingType={typeParam}
+            />
           </TabsContent>
         )}
       </Tabs>
+
+      {canUseAi && effectiveStudent && (
+        <StudentChatPanel
+          open={chatOpen}
+          onOpenChange={setChatOpen}
+          student={effectiveStudent}
+        />
+      )}
 
       {/* Add Goal Dialog */}
       <Dialog open={showAddGoal} onOpenChange={v => !v && setShowAddGoal(false)}>
@@ -684,7 +765,7 @@ export default function StudentProfile() {
                   <Select value={addGoalForm.type} onValueChange={v => setAddGoalForm(p => ({ ...p, type: v, stage: '', item_id: '' }))}>
                     <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      {['PT','OT','ST','班主任訓練'].map(t => <SelectItem key={t} value={t}>{t}</SelectItem>)}
+                      {ALL_GOAL_TYPES.map(t => <SelectItem key={t} value={t}>{t}</SelectItem>)}
                     </SelectContent>
                   </Select>
                 </div>
@@ -779,8 +860,8 @@ export default function StudentProfile() {
       </Dialog>
 
       {/* Score Dialog */}
-      <Dialog open={!!showScoreDialog} onOpenChange={v => !v && setShowScoreDialog(null)}>
-        <DialogContent className="max-w-sm">
+      <Dialog open={!!showScoreDialog} onOpenChange={v => !v && (setShowScoreDialog(null), setScoreW5h1h(emptyW5h1hFields()), setScoreAiText(''), setScoreW5h1hError(''))}>
+        <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>新增評分</DialogTitle>
             {showScoreDialog && <p className="text-sm text-muted-foreground">{studentGoals.find(g => g.id === showScoreDialog)?.title}</p>}
@@ -818,25 +899,52 @@ export default function StudentProfile() {
               </div>
               <Input value={scoreForm.period} onChange={e => setScoreForm(p => ({ ...p, period: e.target.value }))} placeholder="或自行輸入，如：2026年第一學期" className="h-9 text-sm" />
             </div>
-            <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1 block">備註</label>
-              <Textarea value={scoreForm.note} onChange={e => setScoreForm(p => ({ ...p, note: e.target.value }))} placeholder="簡短說明進展情況..." className="min-h-[70px] text-sm" />
-            </div>
+            <FiveWOneHInput
+              aiMode={aiFormMode}
+              fields={scoreW5h1h}
+              onFieldsChange={setScoreW5h1h}
+              aiText={scoreAiText}
+              onAiTextChange={setScoreAiText}
+              context={showScoreDialog ? `新增評分：${studentGoals.find(g => g.id === showScoreDialog)?.title || ''}` : ''}
+              validationMessage={scoreW5h1hError}
+              onValidationMessageChange={setScoreW5h1hError}
+              aiTextLabel="備註"
+              aiTextPlaceholder="簡短說明進展情況，須涵蓋 5W1H…"
+            />
             <div className="flex justify-end gap-2">
-              <Button variant="outline" onClick={() => setShowScoreDialog(null)}>取消</Button>
-              <Button onClick={() => {
+              <Button variant="outline" onClick={() => { setShowScoreDialog(null); setScoreW5h1h(emptyW5h1hFields()); setScoreAiText(''); setScoreW5h1hError(''); }}>取消</Button>
+              <Button disabled={scoreSubmitting} onClick={async () => {
                 const goal = studentGoals.find(g => g.id === showScoreDialog);
                 if (!goal || !scoreForm.score) return;
-                submitScoreMutation.mutate({
-                  student_goal_id: showScoreDialog, student_id: effectiveStudent.id, type: goal.type, title: goal.title,
-                  score: scoreForm.score, note: scoreForm.note, scored_by: userName, scored_by_role: currentRole,
-                  score_date: new Date().toISOString().split('T')[0],
-                  period: scoreForm.period || new Date().toLocaleDateString('zh-HK', { year: 'numeric', month: 'long' }),
-                });
-                setShowScoreDialog(null);
-                setScoreForm({ score: 3, note: '', period: '' });
+                setScoreSubmitting(true);
+                setScoreW5h1hError('');
+                try {
+                  const gate = await gateW5h1hSubmit({
+                    aiMode: aiFormMode,
+                    fields: scoreW5h1h,
+                    aiText: scoreAiText,
+                    context: `新增評分：${goal.title}`,
+                  });
+                  if (!gate.complete) {
+                    setScoreW5h1hError(gate.message || '請填寫完整的 5W1H 內容。');
+                    return;
+                  }
+                  const { w5h1h, text } = buildW5h1hPayload({ aiMode: aiFormMode, fields: scoreW5h1h, aiText: scoreAiText });
+                  submitScoreMutation.mutate({
+                    student_goal_id: showScoreDialog, student_id: effectiveStudent.id, type: goal.type, title: goal.title,
+                    score: scoreForm.score, note: text, w5h1h, scored_by: userName, scored_by_role: currentRole,
+                    score_date: new Date().toISOString().split('T')[0],
+                    period: scoreForm.period || new Date().toLocaleDateString('zh-HK', { year: 'numeric', month: 'long' }),
+                  });
+                  setShowScoreDialog(null);
+                  setScoreForm({ score: 3, note: '', period: '' });
+                  setScoreW5h1h(emptyW5h1hFields());
+                  setScoreAiText('');
+                } finally {
+                  setScoreSubmitting(false);
+                }
               }}>
-                <Star className="w-4 h-4 mr-1.5" /> 提交評分
+                <Star className="w-4 h-4 mr-1.5" /> {scoreSubmitting ? '驗證中...' : '提交評分'}
               </Button>
             </div>
           </div>

@@ -15,9 +15,24 @@ import { SKILL_DIMENSIONS } from '@/pages/TrainingLibrary';
 import StudentPicker from '@/components/students/StudentPicker';
 import { useNavigate } from 'react-router-dom';
 
-const TYPE_COLORS = { PT: '#22c55e', OT: '#a855f7', ST: '#f97316', '班主任訓練': '#3b82f6' };
-const TYPE_LABELS = { PT: 'PT 物理治療', OT: 'OT 職業治療', ST: 'ST 言語治療', '班主任訓練': '班主任訓練' };
-const RADAR_FILLS = { PT: '#22c55e', OT: '#a855f7', ST: '#f97316', '班主任訓練': '#3b82f6' };
+import { ALL_GOAL_TYPES, EXTENDED_THERAPY_TABS } from '@/lib/therapyTypes';
+
+const TYPE_COLORS = {
+  PT: '#22c55e',
+  OT: '#a855f7',
+  ST: '#f97316',
+  ...Object.fromEntries(EXTENDED_THERAPY_TABS.map((t) => [t.type, t.hex])),
+};
+const TYPE_LABELS = {
+  PT: 'PT 物理治療',
+  OT: 'OT 職業治療',
+  ST: 'ST 言語治療',
+  ...Object.fromEntries(EXTENDED_THERAPY_TABS.map((t) => [t.type, t.label])),
+};
+const RADAR_FILLS = { ...TYPE_COLORS };
+TYPE_COLORS['班主任訓練'] = TYPE_COLORS['遊戲治療'];
+TYPE_LABELS['班主任訓練'] = '遊戲治療';
+RADAR_FILLS['班主任訓練'] = RADAR_FILLS['遊戲治療'];
 
 export default function TherapyDashboard() {
   const navigate = useNavigate();

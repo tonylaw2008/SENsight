@@ -7,6 +7,14 @@
 > Submit 點擊後重新系統validate一次，才允許操作，否則返回用戶提示（A模式）
 >
 > Break down for 6 fields to input, and make one more functions of AI checking for and limited this ai checking by config file to display in UI or not.
+>
+>
+> mandate
+>
+> 文檔中提及的 mandate 是指強制要求填寫 5W1H, AI 檢查模式 還是 表單Form方式 
+> 
+
+
 
 
 

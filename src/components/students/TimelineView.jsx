@@ -17,9 +17,29 @@ import { invokeLLM } from '@/api/integrations';
 import { buildTimelineSummaryContext } from '@/lib/timelineSummaryContext';
 import { normalizeMarkdownForDisplay } from '@/lib/normalizeMarkdownForDisplay';
 import RichMarkdown from '@/components/ui/RichMarkdown';
+import FiveWOneHInput from '@/components/forms/FiveWOneHInput';
+import {
+  emptyW5h1hFields,
+  isAiFormValidateEnabled,
+  gateW5h1hSubmit,
+  buildW5h1hPayload,
+} from '@/lib/fiveWOneH';
 
-const TYPE_COLORS = { PT: 'text-green-600 bg-green-50 border-green-200', OT: 'text-purple-600 bg-purple-50 border-purple-200', ST: 'text-orange-600 bg-orange-50 border-orange-200', '班主任訓練': 'text-blue-600 bg-blue-50 border-blue-200' };
-const TYPE_DOT = { PT: 'bg-green-500', OT: 'bg-purple-500', ST: 'bg-orange-500', '班主任訓練': 'bg-blue-500' };
+import {
+  buildTypeStyleMap,
+  buildCategoryToType,
+  ALL_GOAL_TYPES,
+} from '@/lib/therapyTypes';
+
+const _typeStyle = buildTypeStyleMap();
+const TYPE_COLORS = Object.fromEntries(
+  Object.entries(_typeStyle).map(([k, v]) => [k, `${v.text} ${v.bgSoft}`])
+);
+const TYPE_DOT = Object.fromEntries(
+  Object.entries(_typeStyle).map(([k, v]) => [k, v.dot])
+);
+TYPE_COLORS['班主任訓練'] = TYPE_COLORS['遊戲治療'] || 'text-blue-600 bg-blue-50 border-blue-200';
+TYPE_DOT['班主任訓練'] = TYPE_DOT['遊戲治療'] || 'bg-blue-500';
 const RADAR_COLORS = ['#94a3b8', '#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#a855f7'];
 const SCORE_LABELS = { 1: '未開始', 2: '初步', 3: '發展中', 4: '接近達成', 5: '完全達成' };
 
@@ -93,16 +113,20 @@ function buildYearlyRadar(ratings, type, years) {
   });
 }
 
-const CATEGORY_TO_TYPE = { pt: 'PT', ot: 'OT', st: 'ST', game_therapy: '班主任訓練' };
+const CATEGORY_TO_TYPE = buildCategoryToType();
 
-export default function TimelineView({ student, editableTypes = [] }) {
+export default function TimelineView({ student, editableTypes = [], initialOpenRating = false, initialRatingType = null }) {
   const allowedTypes = editableTypes.map(c => CATEGORY_TO_TYPE[c]).filter(Boolean);
   const [filterType, setFilterType] = useState('all');
   const [filterYear, setFilterYear] = useState('all');
   const [radarType, setRadarType] = useState('PT');
   const [showRatingDialog, setShowRatingDialog] = useState(false);
   const defaultType = allowedTypes.length > 0 ? allowedTypes[0] : 'PT';
-  const [ratingForm, setRatingForm] = useState({ type: defaultType, rated_date: new Date().toISOString().split('T')[0], dimensions: {}, overall_comment: '' });
+  const [ratingForm, setRatingForm] = useState({ type: defaultType, rated_date: new Date().toISOString().split('T')[0], dimensions: {} });
+  const [overallW5h1h, setOverallW5h1h] = useState(emptyW5h1hFields);
+  const [overallAiText, setOverallAiText] = useState('');
+  const [overallW5h1hError, setOverallW5h1hError] = useState('');
+  const aiFormMode = isAiFormValidateEnabled();
   const [detailEvent, setDetailEvent] = useState(null);
 
   const { userName } = useDemoUser();
@@ -117,6 +141,21 @@ export default function TimelineView({ student, editableTypes = [] }) {
   useEffect(() => {
     setAiSummary(normalizeMarkdownForDisplay(student?.ai_timeline_summary || ''));
   }, [student?.id, student?.ai_timeline_summary]);
+
+  useEffect(() => {
+    if (!initialOpenRating) return;
+    const type = initialRatingType && allowedTypes.includes(initialRatingType)
+      ? initialRatingType
+      : defaultType;
+    const dims = SKILL_DIMENSIONS[type] || [];
+    const initDims = {};
+    dims.forEach(d => { initDims[d] = { score: null, comment: '' }; });
+    setRatingForm({ type, rated_date: new Date().toISOString().split('T')[0], dimensions: initDims });
+    setOverallW5h1h(emptyW5h1hFields());
+    setOverallAiText('');
+    setOverallW5h1hError('');
+    setShowRatingDialog(true);
+  }, [initialOpenRating, initialRatingType]);
 
   const { data: scores = [] } = useQuery({
     queryKey: ['student_goal_scores', student?.id],
@@ -178,8 +217,33 @@ export default function TimelineView({ student, editableTypes = [] }) {
     return parts.join(' · ') || '尚無記錄';
   };
 
+  const resetRatingForm = () => {
+    const dims = SKILL_DIMENSIONS[defaultType] || [];
+    const initDims = {};
+    dims.forEach(d => { initDims[d] = { score: null, comment: '' }; });
+    setRatingForm({ type: defaultType, rated_date: new Date().toISOString().split('T')[0], dimensions: initDims });
+    setOverallW5h1h(emptyW5h1hFields());
+    setOverallAiText('');
+    setOverallW5h1hError('');
+  };
+
   const saveMutation = useMutation({
     mutationFn: async () => {
+      const gate = await gateW5h1hSubmit({
+        aiMode: aiFormMode,
+        fields: overallW5h1h,
+        aiText: overallAiText,
+        context: `${ratingForm.type} 年度能力評估`,
+      });
+      if (!gate.complete) {
+        throw new Error(gate.message || '請填寫完整的 5W1H 整體評語。');
+      }
+      const { w5h1h, text } = buildW5h1hPayload({
+        aiMode: aiFormMode,
+        fields: overallW5h1h,
+        aiText: overallAiText,
+      });
+
       const dims = SKILL_DIMENSIONS[ratingForm.type] || [];
       const promises = dims.map(dim => {
         const entry = ratingForm.dimensions[dim];
@@ -194,33 +258,39 @@ export default function TimelineView({ student, editableTypes = [] }) {
           rated_date: ratingForm.rated_date,
         });
       }).filter(Boolean);
-      if (ratingForm.overall_comment?.trim()) {
-        promises.push(StudentSkillRating.create({
-          student_id: student.id,
-          type: ratingForm.type,
-          dimension: '整體評語',
-          score: 3,
-          comment: ratingForm.overall_comment.trim(),
-          rated_by: userName || '',
-          rated_date: ratingForm.rated_date,
-        }));
-      }
+
+      promises.push(StudentSkillRating.create({
+        student_id: student.id,
+        type: ratingForm.type,
+        dimension: '整體評語',
+        score: 3,
+        comment: text,
+        w5h1h,
+        rated_by: userName || '',
+        rated_date: ratingForm.rated_date,
+      }));
+
       return Promise.all(promises);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['student_skill_ratings', student?.id] });
       setShowRatingDialog(false);
-      setRatingForm({ type: defaultType, rated_date: new Date().toISOString().split('T')[0], dimensions: {}, overall_comment: '' });
+      resetRatingForm();
+    },
+    onError: (err) => {
+      setOverallW5h1hError(err.message || '儲存失敗');
     },
   });
 
   const openRatingDialog = () => {
-    // Determine the type to show based on defaultType (which checks allowedTypes)
     const activeType = defaultType;
     const dims = SKILL_DIMENSIONS[activeType] || [];
     const initDims = {};
     dims.forEach(d => { initDims[d] = { score: null, comment: '' }; });
-    setRatingForm(p => ({ ...p, type: activeType, dimensions: initDims, overall_comment: '' }));
+    setRatingForm({ type: activeType, rated_date: new Date().toISOString().split('T')[0], dimensions: initDims });
+    setOverallW5h1h(emptyW5h1hFields());
+    setOverallAiText('');
+    setOverallW5h1hError('');
     setShowRatingDialog(true);
   };
 
@@ -228,7 +298,10 @@ export default function TimelineView({ student, editableTypes = [] }) {
     const dims = SKILL_DIMENSIONS[type] || [];
     const initDims = {};
     dims.forEach(d => { initDims[d] = { score: null, comment: '' }; });
-    setRatingForm(p => ({ ...p, type, dimensions: initDims, overall_comment: '' }));
+    setRatingForm({ type, rated_date: ratingForm.rated_date, dimensions: initDims });
+    setOverallW5h1h(emptyW5h1hFields());
+    setOverallAiText('');
+    setOverallW5h1hError('');
   };
 
   const allDimsRated = useMemo(() => {
@@ -307,7 +380,7 @@ export default function TimelineView({ student, editableTypes = [] }) {
           <div className="flex items-center justify-between flex-wrap gap-2">
             <CardTitle className="text-base">能力發展雷達圖（各年度比較）</CardTitle>
             <div className="flex gap-1">
-              {['PT', 'OT', 'ST', '班主任訓練'].map(t => (
+              {ALL_GOAL_TYPES.map(t => (
                 <button key={t} onClick={() => setRadarType(t)}
                   className={`px-2 py-1 rounded-md text-xs border transition-colors ${radarType === t ? 'bg-primary text-primary-foreground border-primary' : 'bg-background hover:bg-muted border-border'}`}>
                   {t}
@@ -347,7 +420,7 @@ export default function TimelineView({ student, editableTypes = [] }) {
           <SelectTrigger className="w-32 h-8 text-xs"><SelectValue placeholder="類型" /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">全部類型</SelectItem>
-            {['PT', 'OT', 'ST', '班主任訓練'].map(t => <SelectItem key={t} value={t}>{t}</SelectItem>)}
+            {ALL_GOAL_TYPES.map(t => <SelectItem key={t} value={t}>{t}</SelectItem>)}
           </SelectContent>
         </Select>
         <Select value={filterYear} onValueChange={setFilterYear}>
@@ -474,12 +547,17 @@ export default function TimelineView({ student, editableTypes = [] }) {
           </div>
 
           <div className="px-5 py-3 border-t">
-            <label className="text-xs font-medium text-muted-foreground mb-1.5 block">整體評語（選填）</label>
-            <Textarea
-              value={ratingForm.overall_comment}
-              onChange={e => setRatingForm(p => ({ ...p, overall_comment: e.target.value }))}
-              placeholder="對此學生的整體能力表現、進步或建議..."
-              className="min-h-[60px] text-sm"
+            <FiveWOneHInput
+              aiMode={aiFormMode}
+              fields={overallW5h1h}
+              onFieldsChange={setOverallW5h1h}
+              aiText={overallAiText}
+              onAiTextChange={setOverallAiText}
+              context={`${ratingForm.type} 年度能力評估 — ${student?.name_zh || ''}`}
+              validationMessage={overallW5h1hError}
+              onValidationMessageChange={setOverallW5h1hError}
+              aiTextLabel="整體評語"
+              aiTextPlaceholder="對此學生的整體能力表現、進步或建議，須涵蓋 5W1H…"
             />
           </div>
 

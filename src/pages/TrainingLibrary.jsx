@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { BookOpen, Plus, Edit, Trash2, ChevronDown, ChevronRight, Save } from 'lucide-react';
+import { BookOpen, Plus, Edit, Trash2, ChevronDown, ChevronRight, Save, Upload, Download } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -12,32 +12,43 @@ import useDemoUser from '@/lib/demoUser';
 import { useAuth } from '@/lib/AuthContext';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { TrainingLibraryItem } from '@/api/entities';
+import { ALL_GOAL_TYPES, EXTENDED_THERAPY_TABS } from '@/lib/therapyTypes';
+import { DEFAULT_TRAINING_LIBRARY_LANGUAGE } from '@/lib/trainingLibraryLanguages';
+import TrainingLibraryImportDialog from '@/components/training/TrainingLibraryImportDialog';
 
 const TYPE_COLORS = {
   PT: 'bg-green-100 text-green-700 border-green-200',
   OT: 'bg-purple-100 text-purple-700 border-purple-200',
   ST: 'bg-orange-100 text-orange-700 border-orange-200',
-  '班主任訓練': 'bg-blue-100 text-blue-700 border-blue-200',
+  ...Object.fromEntries(EXTENDED_THERAPY_TABS.map((t) => [t.type, t.libraryBadge])),
 };
 
-const TYPES = ['PT', 'OT', 'ST', '班主任訓練'];
+const TYPES = ALL_GOAL_TYPES;
 
-// Role access: who can edit which types
 const CAN_EDIT = {
   PT: ['pt', 'admin', 'principal', 'vice_principal', 'assistant_principal'],
   OT: ['ot', 'admin', 'principal', 'vice_principal', 'assistant_principal'],
   ST: ['st', 'admin', 'principal', 'vice_principal', 'assistant_principal'],
-  班主任訓練: ['class_teacher', 'admin', 'principal', 'vice_principal', 'assistant_principal', 'nurse'],
+  ...Object.fromEntries(EXTENDED_THERAPY_TABS.map((t) => [t.type, t.libraryEditRoles])),
 };
 
 export const SKILL_DIMENSIONS = {
   PT: ['軀幹穩定', '上肢力量', '下肢力量', '平衡', '步態移位', '耐力'],
   OT: ['精細動作', '書寫', '自理', '感覺調節', '視覺感知', '輔具使用'],
   ST: ['詞彙理解', '口語表達', '社交溝通', '仿說', '指示遵從', 'AAC'],
-  '班主任訓練': ['課堂行為', '同儕互動', '情緒管理', '任務專注'],
+  ...Object.fromEntries(EXTENDED_THERAPY_TABS.map((t) => [t.type, t.skillDims])),
 };
 
-const BLANK_ITEM = { type: 'PT', stage: '', stage_order: 1, category: '', title: '', description: '', method: '' };
+const BLANK_ITEM = {
+  type: 'PT',
+  stage: '',
+  stage_order: 1,
+  category: '',
+  title: '',
+  description: '',
+  method: '',
+  language_code: DEFAULT_TRAINING_LIBRARY_LANGUAGE,
+};
 
 export default function TrainingLibrary() {
   const { currentRole } = useDemoUser();
@@ -49,6 +60,7 @@ export default function TrainingLibrary() {
   const [expandedStages, setExpandedStages] = useState({});
   const [editItem, setEditItem] = useState(null);
   const [isNew, setIsNew] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
 
   const isAdmin = ['admin', 'principal', 'vice_principal', 'assistant_principal'].includes(currentRole);
   const canEditType = (type) => CAN_EDIT[type]?.includes(currentRole);
@@ -104,13 +116,23 @@ export default function TrainingLibrary() {
           <BookOpen className="w-6 h-6 text-primary" />
           <div>
             <h1 className="text-2xl font-bold">訓練目標資料庫</h1>
-            <p className="text-sm text-muted-foreground">管理PT / OT / ST / 班主任訓練的分階段目標項目</p>
+            <p className="text-sm text-muted-foreground">管理 PT / OT / ST / 遊戲治療 / 情緒治療 / 行為治療 / 學科的分階段目標項目</p>
           </div>
         </div>
         {canEditType(activeType) && (
-          <Button onClick={openNew} className="gap-2">
-            <Plus className="w-4 h-4" /> 新增項目
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" className="gap-2" asChild>
+              <a href="/templates/training_library_import_template.xlsx" download>
+                <Download className="w-4 h-4" /> 導入模版
+              </a>
+            </Button>
+            <Button variant="outline" className="gap-2" onClick={() => setImportOpen(true)}>
+              <Upload className="w-4 h-4" /> 批量導入
+            </Button>
+            <Button onClick={openNew} className="gap-2">
+              <Plus className="w-4 h-4" /> 新增項目
+            </Button>
+          </div>
         )}
       </div>
 
@@ -244,6 +266,13 @@ export default function TrainingLibrary() {
           )}
         </DialogContent>
       </Dialog>
+
+      <TrainingLibraryImportDialog
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        impersonateRole={currentRole}
+        onSuccess={() => queryClient.invalidateQueries({ queryKey: ['training_library'] })}
+      />
     </div>
   );
 }

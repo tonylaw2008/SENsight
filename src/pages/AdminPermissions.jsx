@@ -21,15 +21,15 @@ const buildDefaultPerms = () => {
   perms.vice_principal = fullAccess;
   perms.assistant_principal = fullAccess;
   perms.admin = fullAccess;
-  perms.subject_head = { ...viewOnly, pt: [1, 1], ot: [1, 1], st: [1, 1], game_therapy: [1, 1], academic: [1, 1], social: [0, 0], transport: [0, 0], learning: [1, 1] };
-  perms.class_teacher = { ...viewOnly, game_therapy: [1, 1], academic: [1, 1], learning: [1, 1] };
-  perms.subject_teacher = { ...viewOnly, social: [0, 0], transport: [0, 0], academic: [1, 1], learning: [1, 1] };
-  perms.pt = { basic: [1, 0], medical: [1, 0], pt: [1, 1], ot: [0, 0], st: [0, 0], game_therapy: [0, 0], social: [0, 0], academic: [1, 0], transport: [0, 0], learning: [1, 1] };
-  perms.ot = { basic: [1, 0], medical: [1, 0], pt: [0, 0], ot: [1, 1], st: [0, 0], game_therapy: [0, 0], social: [0, 0], academic: [1, 0], transport: [0, 0], learning: [1, 1] };
-  perms.st = { basic: [1, 0], medical: [1, 0], pt: [0, 0], ot: [0, 0], st: [1, 1], game_therapy: [0, 0], social: [0, 0], academic: [1, 0], transport: [0, 0], learning: [1, 1] };
-  perms.social_worker = { basic: [1, 0], medical: [1, 0], pt: [0, 0], ot: [0, 0], st: [0, 0], game_therapy: [0, 0], social: [1, 1], academic: [0, 0], transport: [0, 0], learning: [1, 0] };
-  perms.ta = { basic: [1, 0], medical: [1, 0], pt: [0, 0], ot: [0, 0], st: [0, 0], game_therapy: [0, 0], social: [0, 0], academic: [1, 0], transport: [1, 0], learning: [1, 0] };
-  perms.janitor = { basic: [1, 0], medical: [1, 0], pt: [0, 0], ot: [0, 0], st: [0, 0], game_therapy: [0, 0], social: [0, 0], academic: [0, 0], transport: [1, 0], learning: [0, 0] };
+  perms.subject_head = { ...viewOnly, pt: [1, 1], ot: [1, 1], st: [1, 1], play_therapy: [1, 1], emotion_therapy: [1, 0], behavior_therapy: [1, 0], subjects: [1, 1], academic: [1, 1], social: [0, 0], transport: [0, 0], learning: [1, 1] };
+  perms.class_teacher = { ...viewOnly, play_therapy: [1, 1], emotion_therapy: [1, 0], behavior_therapy: [1, 0], subjects: [1, 0], academic: [1, 1], learning: [1, 1] };
+  perms.subject_teacher = { ...viewOnly, social: [0, 0], transport: [0, 0], academic: [1, 1], subjects: [1, 1], learning: [1, 1] };
+  perms.pt = { basic: [1, 0], medical: [1, 0], pt: [1, 1], ot: [0, 0], st: [0, 0], play_therapy: [1, 0], emotion_therapy: [0, 0], behavior_therapy: [0, 0], subjects: [0, 0], social: [0, 0], academic: [1, 0], transport: [0, 0], learning: [1, 1] };
+  perms.ot = { basic: [1, 0], medical: [1, 0], pt: [0, 0], ot: [1, 1], st: [0, 0], play_therapy: [1, 0], emotion_therapy: [0, 0], behavior_therapy: [0, 0], subjects: [0, 0], social: [0, 0], academic: [1, 0], transport: [0, 0], learning: [1, 1] };
+  perms.st = { basic: [1, 0], medical: [1, 0], pt: [0, 0], ot: [0, 0], st: [1, 1], play_therapy: [1, 0], emotion_therapy: [0, 0], behavior_therapy: [0, 0], subjects: [0, 0], social: [0, 0], academic: [1, 0], transport: [0, 0], learning: [1, 1] };
+  perms.social_worker = { basic: [1, 0], medical: [1, 0], pt: [0, 0], ot: [0, 0], st: [0, 0], play_therapy: [0, 0], emotion_therapy: [1, 1], behavior_therapy: [1, 1], subjects: [0, 0], social: [1, 1], academic: [0, 0], transport: [0, 0], learning: [1, 0] };
+  perms.ta = { basic: [1, 0], medical: [1, 0], pt: [0, 0], ot: [0, 0], st: [0, 0], play_therapy: [0, 0], emotion_therapy: [0, 0], behavior_therapy: [0, 0], subjects: [0, 0], social: [0, 0], academic: [1, 0], transport: [1, 0], learning: [1, 0] };
+  perms.janitor = { basic: [1, 0], medical: [1, 0], pt: [0, 0], ot: [0, 0], st: [0, 0], play_therapy: [0, 0], emotion_therapy: [0, 0], behavior_therapy: [0, 0], subjects: [0, 0], social: [0, 0], academic: [0, 0], transport: [1, 0], learning: [0, 0] };
   return perms;
 };
 

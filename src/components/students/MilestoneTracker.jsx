@@ -5,11 +5,18 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Plus, Trophy, TrendingUp } from 'lucide-react';
 import useDemoUser from '@/lib/demoUser';
+import FiveWOneHInput from '@/components/forms/FiveWOneHInput';
+import {
+  emptyW5h1hFields,
+  isAiFormValidateEnabled,
+  gateW5h1hSubmit,
+  buildW5h1hPayload,
+  formatSupabaseError,
+} from '@/lib/fiveWOneH';
 
 const CATEGORIES = ['學習技能', '生活自理', '溝通語言', '社交情緒', '肢體運動', '其他'];
 const LEVELS = ['初步嘗試', '需提示達成', '獨立達成', '穩定掌握'];
@@ -32,11 +39,17 @@ const CAT_ICONS = {
   '社交情緒': '🤝', '肢體運動': '🏃', '其他': '⭐',
 };
 
-export default function MilestoneTracker({ studentId, studentName }) {
+export default function MilestoneTracker({ studentId, studentName, initialOpen = false }) {
   const { currentRole, userName } = useDemoUser();
-  const [showAdd, setShowAdd] = useState(false);
+  const [showAdd, setShowAdd] = useState(initialOpen);
   const [filterCat, setFilterCat] = useState('all');
-  const [form, setForm] = useState({ category: '學習技能', title: '', description: '', achieved_date: new Date().toISOString().split('T')[0], level: '獨立達成', evidence_notes: '' });
+  const [form, setForm] = useState({ category: '學習技能', title: '', achieved_date: new Date().toISOString().split('T')[0], level: '獨立達成' });
+  const [w5h1hFields, setW5h1hFields] = useState(emptyW5h1hFields);
+  const [aiText, setAiText] = useState('');
+  const [w5h1hError, setW5h1hError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [aiValidated, setAiValidated] = useState(false);
+  const aiFormMode = isAiFormValidateEnabled();
   const qc = useQueryClient();
 
   const canAdd = ['class_teacher', 'admin', 'principal', 'vice_principal', 'assistant_principal', 'ta', 'pt', 'ot', 'st'].includes(currentRole);
@@ -46,10 +59,51 @@ export default function MilestoneTracker({ studentId, studentName }) {
     queryFn: () => Milestone.filter({ student_id: studentId }, '-achieved_date'),
   });
 
+  const resetForm = () => {
+    setForm({ category: '學習技能', title: '', achieved_date: new Date().toISOString().split('T')[0], level: '獨立達成' });
+    setW5h1hFields(emptyW5h1hFields());
+    setAiText('');
+    setW5h1hError('');
+    setAiValidated(false);
+  };
+
   const addMutation = useMutation({
-    mutationFn: () => Milestone.create({ ...form, student_id: studentId, recorded_by: userName }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['milestones', studentId] }); setShowAdd(false); setForm({ category: '學習技能', title: '', description: '', achieved_date: new Date().toISOString().split('T')[0], level: '獨立達成', evidence_notes: '' }); }
+    mutationFn: (payload) => Milestone.create(payload),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['milestones', studentId] }); setShowAdd(false); resetForm(); },
+    onError: (err) => setW5h1hError(formatSupabaseError(err)),
   });
+
+  const handleAdd = async () => {
+    if (!form.title) return;
+    setSubmitting(true);
+    setW5h1hError('');
+    try {
+      const gate = await gateW5h1hSubmit({
+        aiMode: aiFormMode,
+        fields: w5h1hFields,
+        aiText,
+        context: `記錄新里程碑：${form.title}`,
+        skipAiRevalidate: aiValidated,
+      });
+      if (!gate.complete) {
+        setW5h1hError(gate.message || '請填寫完整的 5W1H 內容。');
+        return;
+      }
+      const { w5h1h, text } = buildW5h1hPayload({ aiMode: aiFormMode, fields: w5h1hFields, aiText });
+      await addMutation.mutateAsync({
+        ...form,
+        description: text,
+        evidence_notes: null,
+        w5h1h,
+        student_id: studentId,
+        recorded_by: userName,
+      });
+    } catch (err) {
+      if (!addMutation.isError) setW5h1hError(formatSupabaseError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const filtered = filterCat === 'all' ? milestones : milestones.filter(m => m.category === filterCat);
 
@@ -196,18 +250,23 @@ export default function MilestoneTracker({ studentId, studentName }) {
               <label className="text-xs font-medium text-muted-foreground mb-1 block">達成日期</label>
               <Input type="date" value={form.achieved_date} onChange={e => setForm(p => ({ ...p, achieved_date: e.target.value }))} className="h-9 text-sm" />
             </div>
-            <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1 block">詳細描述</label>
-              <Textarea value={form.description} onChange={e => setForm(p => ({ ...p, description: e.target.value }))} placeholder="描述學生的表現..." className="text-sm min-h-[60px]" />
-            </div>
-            <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1 block">觀察記錄/佐證</label>
-              <Textarea value={form.evidence_notes} onChange={e => setForm(p => ({ ...p, evidence_notes: e.target.value }))} placeholder="課堂觀察、作品描述..." className="text-sm min-h-[50px]" />
-            </div>
+            <FiveWOneHInput
+              aiMode={aiFormMode}
+              fields={w5h1hFields}
+              onFieldsChange={setW5h1hFields}
+              aiText={aiText}
+              onAiTextChange={(v) => { setAiText(v); setAiValidated(false); }}
+              context={`記錄新里程碑：${form.title || studentName || ''}`}
+              validationMessage={w5h1hError}
+              onValidationMessageChange={setW5h1hError}
+              onAiValidated={setAiValidated}
+              aiTextLabel="詳細描述 / 觀察記錄"
+              aiTextPlaceholder="描述學生表現、課堂觀察或佐證，須涵蓋 5W1H…"
+            />
             <div className="flex justify-end gap-2 pt-1">
-              <Button variant="outline" onClick={() => setShowAdd(false)}>取消</Button>
-              <Button onClick={() => addMutation.mutate()} disabled={!form.title || addMutation.isPending}>
-                {addMutation.isPending ? '儲存中...' : '記錄里程碑'}
+              <Button variant="outline" onClick={() => { setShowAdd(false); resetForm(); }}>取消</Button>
+              <Button onClick={handleAdd} disabled={!form.title || submitting}>
+                {submitting ? '儲存中...' : '記錄里程碑'}
               </Button>
             </div>
           </div>

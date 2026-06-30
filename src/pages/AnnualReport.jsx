@@ -22,9 +22,23 @@ import useStudents from '@/lib/useStudents';
 import { SKILL_DIMENSIONS } from '@/pages/TrainingLibrary';
 import { useAuth } from '@/lib/AuthContext';
 
-const TYPE_COLORS = { PT: '#22c55e', OT: '#a855f7', ST: '#f97316', '班主任訓練': '#3b82f6' };
-const TYPES = ['PT', 'OT', 'ST', '班主任訓練'];
-const TYPE_LABELS = { PT: 'PT 物理治療', OT: 'OT 職業治療', ST: 'ST 言語治療', '班主任訓練': '班主任訓練' };
+import { ALL_GOAL_TYPES, EXTENDED_THERAPY_TABS } from '@/lib/therapyTypes';
+
+const TYPE_COLORS = {
+  PT: '#22c55e',
+  OT: '#a855f7',
+  ST: '#f97316',
+  ...Object.fromEntries(EXTENDED_THERAPY_TABS.map((t) => [t.type, t.hex])),
+};
+const TYPES = ALL_GOAL_TYPES;
+const TYPE_LABELS = {
+  PT: 'PT 物理治療',
+  OT: 'OT 職業治療',
+  ST: 'ST 言語治療',
+  ...Object.fromEntries(EXTENDED_THERAPY_TABS.map((t) => [t.type, t.label])),
+};
+TYPE_COLORS['班主任訓練'] = TYPE_COLORS['遊戲治療'];
+TYPE_LABELS['班主任訓練'] = '遊戲治療';
 const SCORE_LABELS = { 1: '1/5 未開始', 2: '2/5 初步', 3: '3/5 發展中', 4: '4/5 接近達成', 5: '5/5 完全達成' };
 const STATUS_OPTIONS = ['草稿', '已完成'];
 

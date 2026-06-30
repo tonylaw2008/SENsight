@@ -15,6 +15,23 @@ function applyConditions(query, conditions = {}) {
   }, query);
 }
 
+const I18N_COLUMNS = ['stage_en', 'category_en', 'title_en', 'description_en', 'method_en'];
+
+function stripI18nFields(record) {
+  const out = { ...record };
+  for (const col of I18N_COLUMNS) delete out[col];
+  return out;
+}
+
+function hasI18nFields(record) {
+  return I18N_COLUMNS.some((col) => record?.[col] != null && record[col] !== '');
+}
+
+function isMissingColumnError(error, column) {
+  const msg = String(error?.message || error?.details || '').toLowerCase();
+  return msg.includes(String(column).toLowerCase()) || msg.includes('column') && msg.includes('schema cache');
+}
+
 function createEntity(tableName, defaultSelect = '*') {
   return {
     async list(sort, limit) {
@@ -58,8 +75,25 @@ function createEntity(tableName, defaultSelect = '*') {
         .insert(record)
         .select()
         .single();
-      if (error) throw error;
-      return data;
+      if (!error) return data;
+      if (record?.language_code && isMissingColumnError(error, 'language_code')) {
+        const { language_code, ...rest } = record;
+        const retry = await supabase.from(tableName).insert(rest).select().single();
+        if (retry.error) throw retry.error;
+        return retry.data;
+      }
+      if (hasI18nFields(record) && isMissingColumnError(error, 'stage_en')) {
+        const retry = await supabase.from(tableName).insert(stripI18nFields(record)).select().single();
+        if (retry.error) throw retry.error;
+        return retry.data;
+      }
+      if (record?.w5h1h && isMissingColumnError(error, 'w5h1h')) {
+        const { w5h1h, ...rest } = record;
+        const retry = await supabase.from(tableName).insert(rest).select().single();
+        if (retry.error) throw retry.error;
+        return retry.data;
+      }
+      throw error;
     },
 
     async update(id, fields) {

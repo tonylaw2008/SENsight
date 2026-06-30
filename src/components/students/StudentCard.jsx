@@ -2,6 +2,7 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, Archive, ArchiveRestore } from 'lucide-react';
 import { REHAB_ICONS } from '@/lib/constants';
+import { EXTENDED_THERAPY_TABS } from '@/lib/therapyTypes';
 import { Button } from '@/components/ui/button';
 
 const DISABILITY_COLORS = {
@@ -95,10 +96,14 @@ export default function StudentCard({
                   { type: 'PT', color: 'text-green-600', legacy: student.pt_goals },
                   { type: 'OT', color: 'text-purple-600', legacy: student.ot_goals },
                   { type: 'ST', color: 'text-orange-600', legacy: student.st_goals },
-                  { type: '班主任訓練', color: 'text-blue-600', legacy: null },
-                ].filter(t => goalSummary?.[t.type] || t.legacy).map(t => (
+                  ...EXTENDED_THERAPY_TABS.map((t) => ({
+                    type: t.type,
+                    color: t.text,
+                    legacy: student[t.goalField] || (t.goalField === 'play_therapy_goals' ? student.game_therapy_goals : null),
+                  })),
+                ].filter(t => goalSummary?.[t.type] || (goalSummary?.['班主任訓練'] && t.type === '遊戲治療') || t.legacy).map(t => (
                   <p key={t.type} className="text-xs text-muted-foreground line-clamp-1">
-                    <span className={`font-medium ${t.color}`}>{t.type}:</span> {goalSummary?.[t.type] || t.legacy}
+                    <span className={`font-medium ${t.color}`}>{t.type}:</span> {goalSummary?.[t.type] || (t.type === '遊戲治療' ? goalSummary?.['班主任訓練'] : null) || t.legacy}
                   </p>
                 ))}
               </div>

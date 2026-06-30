@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Target, Plus, Star, ChevronDown, ChevronUp, CheckCircle, Clock, Pause, ArrowLeft, Edit, Trash2 } from 'lucide-react';
+import { Target, Plus, Star, ChevronDown, ChevronUp, CheckCircle, Clock, Pause, ArrowLeft, Edit, Trash2, Trophy, Award } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
@@ -12,13 +12,33 @@ import useDemoUser from '@/lib/demoUser';
 import useStudents from '@/lib/useStudents';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { TrainingLibraryItem, StudentGoal, StudentGoalScore } from '@/api/entities';
+import FiveWOneHInput from '@/components/forms/FiveWOneHInput';
+import {
+  emptyW5h1hFields,
+  isAiFormValidateEnabled,
+  gateW5h1hSubmit,
+  buildW5h1hPayload,
+} from '@/lib/fiveWOneH';
 
-const TYPE_COLORS = {
+import {
+  ALL_GOAL_TYPES,
+  EXTENDED_THERAPY_TABS,
+} from '@/lib/therapyTypes';
+
+const CORE_TYPE_COLORS = {
   PT: { badge: 'bg-green-100 text-green-700', border: 'border-l-green-500', score: 'bg-green-500' },
   OT: { badge: 'bg-purple-100 text-purple-700', border: 'border-l-purple-500', score: 'bg-purple-500' },
   ST: { badge: 'bg-orange-100 text-orange-700', border: 'border-l-orange-500', score: 'bg-orange-500' },
-  班主任訓練: { badge: 'bg-blue-100 text-blue-700', border: 'border-l-blue-500', score: 'bg-blue-500' },
 };
+const TYPE_COLORS = {
+  ...CORE_TYPE_COLORS,
+  ...Object.fromEntries(
+    EXTENDED_THERAPY_TABS.map((t) => [t.type, { badge: t.badge, border: t.border, score: t.score }])
+  ),
+};
+if (TYPE_COLORS['遊戲治療']) {
+  TYPE_COLORS['班主任訓練'] = TYPE_COLORS['遊戲治療'];
+}
 
 const STATUS_ICONS = {
   進行中: <Clock className="w-3.5 h-3.5 text-amber-500" />,
@@ -26,16 +46,19 @@ const STATUS_ICONS = {
   暫停: <Pause className="w-3.5 h-3.5 text-gray-400" />,
 };
 
-// Editable types per role
+const EXTENDED_TYPES = EXTENDED_THERAPY_TABS.map((t) => t.type);
 const EDITABLE_TYPES = {
   pt: ['PT'],
   ot: ['OT'],
   st: ['ST'],
-  class_teacher: ['班主任訓練'],
-  admin: ['PT', 'OT', 'ST', '班主任訓練'],
-  principal: ['PT', 'OT', 'ST', '班主任訓練'],
-  vice_principal: ['PT', 'OT', 'ST', '班主任訓練'],
-  assistant_principal: ['PT', 'OT', 'ST', '班主任訓練'],
+  class_teacher: EXTENDED_TYPES,
+  social_worker: ['情緒治療', '行為治療'],
+  subject_teacher: ['學科'],
+  subject_head: ['學科', ...EXTENDED_TYPES],
+  admin: ['PT', 'OT', 'ST', ...EXTENDED_TYPES],
+  principal: ['PT', 'OT', 'ST', ...EXTENDED_TYPES],
+  vice_principal: ['PT', 'OT', 'ST', ...EXTENDED_TYPES],
+  assistant_principal: ['PT', 'OT', 'ST', ...EXTENDED_TYPES],
 };
 
 const SCORE_LABELS = { 1: '未達標', 2: '初步嘗試', 3: '持續進展', 4: '基本達成', 5: '完全達成' };
@@ -72,6 +95,11 @@ export default function StudentGoals() {
   const [editGoalForm, setEditGoalForm] = useState({ custom_note: '', target_date: '' });
   const [expandedGoal, setExpandedGoal] = useState(null);
   const [scoreForm, setScoreForm] = useState({ score: 3, note: '', period: '' });
+  const [scoreW5h1h, setScoreW5h1h] = useState(emptyW5h1hFields);
+  const [scoreAiText, setScoreAiText] = useState('');
+  const [scoreW5h1hError, setScoreW5h1hError] = useState('');
+  const [scoreSubmitting, setScoreSubmitting] = useState(false);
+  const aiFormMode = isAiFormValidateEnabled();
   const [addForm, setAddForm] = useState({ type: 'PT', stage: '', item_id: '', custom_note: '', target_date: '' });
 
   const libraryOfType = TRAINING_LIBRARY.filter(i => i.type === addForm.type);
@@ -145,30 +173,62 @@ export default function StudentGoals() {
     updateGoalStatusMutation.mutate({ id: goalId, status });
   };
 
-  const submitScore = (goalId) => {
-    const goal = goals.find(g => g.id === goalId);
-    if (!goal || !scoreForm.score) return;
-    const newScore = {
-      student_goal_id: goalId,
-      student_id: student.id,
-      type: goal.type,
-      title: goal.title,
-      score: scoreForm.score,
-      note: scoreForm.note,
-      scored_by: userName,
-      scored_by_role: currentRole,
-      score_date: new Date().toISOString().split('T')[0],
-      period: scoreForm.period || new Date().toLocaleDateString('zh-HK', { year: 'numeric', month: 'long' }),
-    };
-    submitScoreMutation.mutate(newScore);
+  const resetScoreDialog = () => {
     setShowScoreDialog(null);
     setScoreForm({ score: 3, note: '', period: '' });
+    setScoreW5h1h(emptyW5h1hFields());
+    setScoreAiText('');
+    setScoreW5h1hError('');
+  };
+
+  const submitScore = async (goalId) => {
+    const goal = goals.find(g => g.id === goalId);
+    if (!goal || !scoreForm.score) return;
+
+    setScoreSubmitting(true);
+    setScoreW5h1hError('');
+    try {
+      const gate = await gateW5h1hSubmit({
+        aiMode: aiFormMode,
+        fields: scoreW5h1h,
+        aiText: scoreAiText,
+        context: `新增評分：${goal.title}`,
+      });
+      if (!gate.complete) {
+        setScoreW5h1hError(gate.message || '請填寫完整的 5W1H 內容。');
+        return;
+      }
+
+      const { w5h1h, text } = buildW5h1hPayload({
+        aiMode: aiFormMode,
+        fields: scoreW5h1h,
+        aiText: scoreAiText,
+      });
+
+      const newScore = {
+        student_goal_id: goalId,
+        student_id: student.id,
+        type: goal.type,
+        title: goal.title,
+        score: scoreForm.score,
+        note: text,
+        w5h1h,
+        scored_by: userName,
+        scored_by_role: currentRole,
+        score_date: new Date().toISOString().split('T')[0],
+        period: scoreForm.period || new Date().toLocaleDateString('zh-HK', { year: 'numeric', month: 'long' }),
+      };
+      submitScoreMutation.mutate(newScore);
+      resetScoreDialog();
+    } finally {
+      setScoreSubmitting(false);
+    }
   };
 
   const getGoalScores = (goalId) => scores.filter(s => s.student_goal_id === goalId).sort((a, b) => b.score_date.localeCompare(a.score_date));
   const getLatestScore = (goalId) => getGoalScores(goalId)[0];
 
-  const TYPES = ['PT', 'OT', 'ST', '班主任訓練'];
+  const TYPES = ALL_GOAL_TYPES;
 
   return (
     <div className="p-4 md:p-6 max-w-5xl mx-auto space-y-5">
@@ -285,8 +345,18 @@ export default function StudentGoals() {
                       {/* Actions */}
                       <div className="flex gap-2 flex-wrap pt-1">
                         {canEditType(goal.type) && (
-                          <Button size="sm" onClick={() => { setShowScoreDialog(goal.id); setScoreForm({ score: 3, note: '', period: '' }); }} className="gap-1.5 h-8 text-xs">
+                          <Button size="sm" onClick={() => { setShowScoreDialog(goal.id); setScoreForm({ score: 3, note: '', period: '' }); setScoreW5h1h(emptyW5h1hFields()); setScoreAiText(''); setScoreW5h1hError(''); }} className="gap-1.5 h-8 text-xs">
                             <Star className="w-3.5 h-3.5" /> 新增評分
+                          </Button>
+                        )}
+                        {canEditType(goal.type) && (
+                          <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); navigate(`/StudentProfile?id=${student.id}&tab=milestones&open=milestone`); }} className="gap-1.5 h-8 text-xs">
+                            <Trophy className="w-3.5 h-3.5" /> 記錄新里程碑
+                          </Button>
+                        )}
+                        {canEditType(goal.type) && (
+                          <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); navigate(`/StudentProfile?id=${student.id}&tab=timeline&open=rating&type=${goal.type}`); }} className="gap-1.5 h-8 text-xs">
+                            <Award className="w-3.5 h-3.5" /> 年度能力評估
                           </Button>
                         )}
                         {(canEditType(goal.type) || isAdmin) && (
@@ -335,7 +405,7 @@ export default function StudentGoals() {
               <Select value={addForm.type} onValueChange={v => setAddForm(p => ({ ...p, type: v, stage: '', item_id: '' }))}>
                 <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  {['PT','OT','ST','班主任訓練'].map(t => <SelectItem key={t} value={t}>{t}</SelectItem>)}
+                  {ALL_GOAL_TYPES.map(t => <SelectItem key={t} value={t}>{t}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
@@ -408,8 +478,8 @@ export default function StudentGoals() {
       </Dialog>
 
       {/* Score Dialog */}
-      <Dialog open={!!showScoreDialog} onOpenChange={v => !v && setShowScoreDialog(null)}>
-        <DialogContent className="max-w-sm">
+      <Dialog open={!!showScoreDialog} onOpenChange={v => !v && resetScoreDialog()}>
+        <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>新增評分</DialogTitle>
             {showScoreDialog && <p className="text-sm text-muted-foreground">{goals.find(g => g.id === showScoreDialog)?.title}</p>}
@@ -431,14 +501,22 @@ export default function StudentGoals() {
               <label className="text-xs font-medium text-muted-foreground mb-1 block">評核期</label>
               <Input value={scoreForm.period} onChange={e => setScoreForm(p => ({ ...p, period: e.target.value }))} placeholder="如：2026年3月" className="h-9 text-sm" />
             </div>
-            <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1 block">備註</label>
-              <Textarea value={scoreForm.note} onChange={e => setScoreForm(p => ({ ...p, note: e.target.value }))} placeholder="簡短說明進展情況..." className="min-h-[70px] text-sm" />
-            </div>
+            <FiveWOneHInput
+              aiMode={aiFormMode}
+              fields={scoreW5h1h}
+              onFieldsChange={setScoreW5h1h}
+              aiText={scoreAiText}
+              onAiTextChange={setScoreAiText}
+              context={showScoreDialog ? `新增評分：${goals.find(g => g.id === showScoreDialog)?.title || ''}` : ''}
+              validationMessage={scoreW5h1hError}
+              onValidationMessageChange={setScoreW5h1hError}
+              aiTextLabel="備註"
+              aiTextPlaceholder="簡短說明進展情況，須涵蓋 5W1H…"
+            />
             <div className="flex justify-end gap-2">
-              <Button variant="outline" onClick={() => setShowScoreDialog(null)}>取消</Button>
-              <Button onClick={() => submitScore(showScoreDialog)}>
-                <Star className="w-4 h-4 mr-1.5" /> 提交評分
+              <Button variant="outline" onClick={resetScoreDialog}>取消</Button>
+              <Button onClick={() => submitScore(showScoreDialog)} disabled={scoreSubmitting}>
+                <Star className="w-4 h-4 mr-1.5" /> {scoreSubmitting ? '驗證中...' : '提交評分'}
               </Button>
             </div>
           </div>

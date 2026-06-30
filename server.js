@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import {
   buildChatbotPrompt,
+  buildStudentChatbotPrompt,
   buildTimelineSummaryPrompt,
   buildDeterministicListResult,
   buildListAdvicePrompt,
@@ -14,7 +15,21 @@ import {
   shouldUseDeterministicList,
   CHATBOT_SYSTEM_MESSAGE,
   TIMELINE_SYSTEM_MESSAGE,
+  STUDENT_CHATBOT_SYSTEM_MESSAGE,
 } from './lib/aiResponseStandard.js';
+import {
+  buildValidate5w1hPrompt,
+  validateW5h1hFields,
+  VALIDATE_5W1H_JSON_SCHEMA,
+  isAiFormValidateEnabled,
+} from './lib/fiveWOneH.js';
+import {
+  parseSheetRows,
+  processTrainingLibraryImport,
+  recordToDbPayload,
+} from './lib/trainingLibraryImport.js';
+import { canEditTrainingLibraryType } from './lib/trainingLibraryRoles.js';
+import { translateTrainingFields, applyTranslation } from './lib/trainingLibraryTranslate.js';
 
 const CHAT_USER_MSG_MAX = 100;
 const CHAT_HISTORY_MAX = 10;
@@ -39,6 +54,13 @@ import {
   resolveStaffAiAlias,
   maskPhonesInText,
 } from './lib/piiRedaction.js';
+import {
+  fetchStudentChatData,
+  buildStudentChatContextText,
+  STUDENT_CHAT_DISCLAIMER,
+  stripStudentChatDisclaimer,
+} from './lib/studentChatContext.js';
+import { normalizeRoleAccess, formatAccessDesc } from './lib/studentAccess.js';
 
 function setRehydrateScope(relevantStudents, tenantStudents, piiMaps, staffEntry, { allowTenantFallback = true } = {}) {
   const scope = relevantStudents?.length
@@ -65,22 +87,28 @@ app.use(express.json());
 
 // Role defaults in case DB is missing
 const DEFAULT_ROLE_ACCESS = {
-  basic: [0,0], medical: [0,0], pt: [0,0], ot: [0,0], st: [0,0], 
+  basic: [0,0], medical: [0,0], pt: [0,0], ot: [0,0], st: [0,0],
+  play_therapy: [0,0], emotion_therapy: [0,0], behavior_therapy: [0,0], subjects: [0,0],
   social: [0,0], academic: [0,0], transport: [0,0], behavior: [0,0],
   learning: [0,0]
 };
 
 const ACCESS_LABELS = {
   basic: '個人基本資料',
-  medical: '飲食與醫療',
+  medical: '醫療記錄',
   pt: 'PT 物理治療',
   ot: 'OT 職業治療',
   st: 'ST 言語治療',
-  social: '家庭與社工',
-  academic: '學業與行為',
-  transport: '交通與安全',
+  play_therapy: '遊戲治療',
+  emotion_therapy: '情緒治療',
+  behavior_therapy: '行為治療',
+  subjects: '學科',
+  social: '社工',
+  academic: '學業行為',
+  transport: '交通安全',
   behavior: '行為紀錄',
-  learning: '學習進度與里程碑',
+  learning: '里程碑與成長軌跡',
+  game_therapy: '遊戲治療',
 };
 
 function getAge(dateString) {
@@ -107,6 +135,195 @@ async function fetchTenantStudents(adminClient, authUserId) {
   else query = query.is('demo_tenant_id', null);
   const { data } = await query;
   return data || [];
+}
+
+async function assertStudentInTenant(adminClient, authUserId, studentId) {
+  const students = await fetchTenantStudents(adminClient, authUserId);
+  const student = students.find((s) => s.id === studentId);
+  if (!student) {
+    const err = new Error('找不到該學生或無權限查看。');
+    err.status = 404;
+    throw err;
+  }
+  return student;
+}
+
+async function getRoleAccessMap(adminClient, effectiveRole) {
+  const { data: permRow } = await adminClient
+    .from('role_permissions')
+    .select('permissions')
+    .eq('role', effectiveRole)
+    .single();
+  const accessMap = permRow?.permissions || DEFAULT_ROLE_ACCESS;
+  return normalizeRoleAccess(accessMap);
+}
+
+async function getOrCreateStudentConversation(adminClient, { studentId, authUserId }) {
+  const { data: existing } = await adminClient
+    .from('student_chat_conversations')
+    .select('*')
+    .eq('student_id', studentId)
+    .eq('auth_user_id', authUserId)
+    .maybeSingle();
+  if (existing) return existing;
+
+  const { data: created, error } = await adminClient
+    .from('student_chat_conversations')
+    .insert({ student_id: studentId, auth_user_id: authUserId })
+    .select('*')
+    .single();
+  if (error) throw error;
+  return created;
+}
+
+async function appendStudentChatMessages(adminClient, { conversationId, userText, assistantText }) {
+  const rows = [];
+  if (userText?.trim()) {
+    rows.push({ conversation_id: conversationId, role: 'user', content: userText.trim() });
+  }
+  if (assistantText?.trim()) {
+    rows.push({ conversation_id: conversationId, role: 'assistant', content: assistantText.trim() });
+  }
+  if (!rows.length) return;
+  const { error } = await adminClient.from('student_chat_messages').insert(rows);
+  if (error) throw error;
+  await adminClient
+    .from('student_chat_conversations')
+    .update({ updated_at: new Date().toISOString() })
+    .eq('id', conversationId);
+}
+
+async function updateConversationSummary(adminClient, conversationId, summary) {
+  if (!summary?.trim()) return;
+  await adminClient
+    .from('student_chat_conversations')
+    .update({
+      conversation_summary: summary.trim().slice(0, 3000),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', conversationId);
+}
+
+async function authenticateRequest(req) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) {
+    return { error: { status: 401, message: 'Unauthorized: Missing token' } };
+  }
+
+  const supabaseUrl = process.env.VITE_SUPABASE_URL;
+  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY;
+  const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !supabaseAnonKey || !supabaseServiceKey) {
+    return { error: { status: 500, message: 'Server configuration error' } };
+  }
+
+  const userClient = createClient(supabaseUrl, supabaseAnonKey, {
+    global: { headers: { Authorization: authHeader } },
+  });
+  const { data: { user: caller } } = await userClient.auth.getUser();
+  if (!caller) {
+    return { error: { status: 401, message: 'Unauthorized: Invalid token' } };
+  }
+
+  const adminClient = createClient(supabaseUrl, supabaseServiceKey);
+  const { data: userProfile } = await adminClient
+    .from('users')
+    .select('role, full_name, can_use_ai')
+    .eq('auth_user_id', caller.id)
+    .single();
+
+  if (userProfile?.can_use_ai === false) {
+    return { error: { status: 403, message: '您目前沒有使用 AI 功能的權限。' } };
+  }
+
+  return {
+    caller,
+    adminClient,
+    userProfile,
+    actualRole: userProfile?.role || 'authenticated',
+    actualName: userProfile?.full_name || caller.email,
+  };
+}
+
+/** Staff auth for non-AI routes (e.g. bulk import). */
+async function authenticateStaffRequest(req) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) {
+    return { error: { status: 401, message: 'Unauthorized: Missing token' } };
+  }
+
+  const supabaseUrl = process.env.VITE_SUPABASE_URL;
+  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY;
+  const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !supabaseAnonKey || !supabaseServiceKey) {
+    return { error: { status: 500, message: 'Server configuration error' } };
+  }
+
+  const userClient = createClient(supabaseUrl, supabaseAnonKey, {
+    global: { headers: { Authorization: authHeader } },
+  });
+  const { data: { user: caller } } = await userClient.auth.getUser();
+  if (!caller) {
+    return { error: { status: 401, message: 'Unauthorized: Invalid token' } };
+  }
+
+  const adminClient = createClient(supabaseUrl, supabaseServiceKey);
+  const { data: userProfile } = await adminClient
+    .from('users')
+    .select('role, full_name')
+    .eq('auth_user_id', caller.id)
+    .single();
+
+  return {
+    caller,
+    adminClient,
+    userProfile,
+    actualRole: userProfile?.role || 'authenticated',
+  };
+}
+
+function resolveEffectiveRole(actualRole, impersonateRole) {
+  if (
+    impersonateRole
+    && ROLES_CAN_IMPERSONATE.includes(actualRole)
+    && VALID_IMPERSONATE_ROLES.has(impersonateRole)
+  ) {
+    return impersonateRole;
+  }
+  return actualRole;
+}
+
+async function makeTrainingTranslateFn({ baseUrl, apiKey, model, meta }) {
+  return async (record) => {
+    let next = { ...record };
+    const { needsZh, needsEn } = record._meta || {};
+
+    if (needsEn && (next.title || next.stage)) {
+      const translated = await translateTrainingFields({
+        sourceLang: 'zh-HK',
+        targetLang: 'en-US',
+        fields: next,
+        baseUrl,
+        apiKey,
+        model,
+        meta,
+      });
+      next = applyTranslation(next, 'en-US', translated);
+    }
+    if (needsZh && (next.title_en || next.stage_en)) {
+      const translated = await translateTrainingFields({
+        sourceLang: 'en-US',
+        targetLang: 'zh-HK',
+        fields: next,
+        baseUrl,
+        apiKey,
+        model,
+        meta,
+      });
+      next = applyTranslation(next, 'zh-HK', translated);
+    }
+    return next;
+  };
 }
 
 /** Remove model thinking blocks and English analysis preambles before the real answer. */
@@ -143,6 +360,7 @@ function buildChatCompletionBody({ model, messages, max_tokens, temperature, str
       json_schema: {
         name: 'structured_response',
         schema: response_json_schema,
+        strict: true,
       },
     };
   }
@@ -220,7 +438,11 @@ async function pipeUpstreamSseToClient(res, upstreamResponse, { maps, students, 
     });
   }
 
-  return charCount;
+  const deliveredToClient = maps?.tokenToReal?.size || students?.length
+    ? rehydrateForClient(rawAcc, maps, students)
+    : rawAcc;
+
+  return { charCount, rawFromLlm: rawAcc, deliveredToClient };
 }
 
 function beginSseResponse(res) {
@@ -248,7 +470,7 @@ async function streamChatCompletionToClient(res, { baseUrl, apiKey, requestBody,
     return;
   }
 
-  const charCount = await pipeUpstreamSseToClient(res, result.response, { maps, students, auditMeta });
+  const { charCount, deliveredToClient } = await pipeUpstreamSseToClient(res, result.response, { maps, students, auditMeta });
   logStreamEnd({
     label,
     meta,
@@ -257,6 +479,7 @@ async function streamChatCompletionToClient(res, { baseUrl, apiKey, requestBody,
   });
   res.write('data: [DONE]\n\n');
   res.end();
+  return { charCount, deliveredToClient };
 }
 
 async function streamListThenAdvice(res, { baseUrl, apiKey, prefix, requestBody, label, meta, maps, students, auditMeta }) {
@@ -303,8 +526,11 @@ function normalizeAdviceSection(advice, maps, students) {
 function sanitizeChatHistory(history) {
   if (!Array.isArray(history)) return [];
   return history
-    .filter((m) => m && (m.role === 'user' || m.role === 'bot') && String(m.text || '').trim())
-    .map((m) => ({ role: m.role, text: String(m.text).trim().slice(0, 2000) }))
+    .filter((m) => m && (m.role === 'user' || m.role === 'bot' || m.role === 'assistant') && String(m.text || m.content || '').trim())
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'bot' : m.role,
+      text: String(m.text || m.content).trim().slice(0, 2000),
+    }))
     .slice(-CHAT_HISTORY_MAX);
 }
 
@@ -368,6 +594,62 @@ async function resolveConversationContext({ history, conversationSummary, baseUr
 }
 
 // Helper to handle LLM requests
+app.get('/api/student-chat/:studentId', async (req, res) => {
+  try {
+    const auth = await authenticateRequest(req);
+    if (auth.error) {
+      return res.status(auth.error.status).json({ error: auth.error.message });
+    }
+
+    const { caller, adminClient } = auth;
+    const studentId = String(req.params.studentId || '').trim();
+    if (!studentId) {
+      return res.status(400).json({ error: '缺少學生 ID。' });
+    }
+
+    await assertStudentInTenant(adminClient, caller.id, studentId);
+
+    const { data: conversation } = await adminClient
+      .from('student_chat_conversations')
+      .select('id, conversation_summary, updated_at')
+      .eq('student_id', studentId)
+      .eq('auth_user_id', caller.id)
+      .maybeSingle();
+
+    if (!conversation) {
+      return res.json({
+        conversation_id: null,
+        conversation_summary: '',
+        messages: [],
+        disclaimer: STUDENT_CHAT_DISCLAIMER,
+      });
+    }
+
+    const { data: messages } = await adminClient
+      .from('student_chat_messages')
+      .select('id, role, content, created_at')
+      .eq('conversation_id', conversation.id)
+      .order('created_at', { ascending: true })
+      .limit(100);
+
+    return res.json({
+      conversation_id: conversation.id,
+      conversation_summary: conversation.conversation_summary || '',
+      messages: (messages || []).map((m) => ({
+        id: m.id,
+        role: m.role === 'assistant' ? 'bot' : 'user',
+        text: m.content,
+        created_at: m.created_at,
+      })),
+      disclaimer: STUDENT_CHAT_DISCLAIMER,
+    });
+  } catch (error) {
+    console.error('GET student-chat error:', error);
+    const status = error.status || 500;
+    res.status(status).json({ error: error.message || '載入對話失敗' });
+  }
+});
+
 app.post('/api/llm', async (req, res) => {
   try {
     // 1. Security Check: Authenticate User via Supabase JWT
@@ -412,7 +694,8 @@ app.post('/api/llm', async (req, res) => {
     const actualRole = userProfile?.role || 'authenticated';
     const actualName = userProfile?.full_name || caller.email;
 
-    const { prompt: reqPrompt, action, payload, response_json_schema, stream: wantStream } = req.body;
+    const { prompt: reqPrompt, action, payload, response_json_schema: reqJsonSchema, stream: wantStream } = req.body;
+    let response_json_schema = reqJsonSchema;
 
     // Allow admins and demo_admin to impersonate roles for testing/demo purposes
     let effectiveRole = actualRole;
@@ -446,6 +729,7 @@ app.post('/api/llm', async (req, res) => {
     
     let prompt = reqPrompt;
     let listQueryMode = null;
+    let studentChatPersist = null;
 
     // 4. Construct Prompts Server-Side using Verified Data
     const apiKey = process.env.OPENAI_API_KEY;
@@ -842,6 +1126,113 @@ User Query: "${redactedUserMsg}"`;
           outboundPrompt: prompt,
         });
       }
+    } else if (action === 'student_chatbot' && payload) {
+      const studentId = String(payload.student_id || '').trim();
+      const userMsg = String(payload.userMsg || '').trim();
+      if (!studentId) {
+        return res.status(400).json({ error: '缺少學生 ID。' });
+      }
+      if (!userMsg) {
+        return res.status(400).json({ error: '請輸入查詢內容。' });
+      }
+      if (userMsg.length > CHAT_USER_MSG_MAX) {
+        return res.status(400).json({ error: `查詢內容不可超過 ${CHAT_USER_MSG_MAX} 字。` });
+      }
+
+      const student = await assertStudentInTenant(adminClient, caller.id, studentId);
+      const access = await getRoleAccessMap(adminClient, effectiveRole);
+      const accessDesc = formatAccessDesc(access);
+
+      piiMaps = buildAliasMaps({
+        students: [student],
+        staff: [{ id: caller.id, full_name: actualName, email: caller.email }],
+      });
+      rehydrateStudents = attachAiAliases([student], piiMaps);
+      const staffAlias = piiMaps.realToToken.get(actualName) || resolveStaffAiAlias({ id: caller.id });
+
+      const chatData = await fetchStudentChatData(adminClient, studentId);
+      const { contextText, studentAlias } = buildStudentChatContextText({
+        student,
+        access,
+        maps: piiMaps,
+        ...chatData,
+      });
+
+      const convoResolved = await resolveConversationContext({
+        history: payload.history,
+        conversationSummary: payload.conversationSummary,
+        baseUrl,
+        apiKey,
+        model,
+        meta: { userId: caller.id, role: effectiveRole, action: 'student_chatbot' },
+        maps: piiMaps,
+      });
+      const { conversationContext, conversationSummary: resolvedSummary } = convoResolved;
+
+      const redactedUserMsg = redactText(userMsg, piiMaps);
+      logPiiAudit('outbound', {
+        action: 'student_chatbot',
+        studentId,
+        userMsgOriginal: userMsg,
+        userMsgRedacted: redactedUserMsg,
+      });
+
+      prompt = buildStudentChatbotPrompt({
+        effectiveRole,
+        staffAlias,
+        accessDesc,
+        studentAlias,
+        studentContextBlock: contextText,
+        userMsg: redactedUserMsg,
+        conversationContext,
+      });
+
+      try {
+        const conversation = await getOrCreateStudentConversation(adminClient, {
+          studentId,
+          authUserId: caller.id,
+        });
+        await appendStudentChatMessages(adminClient, {
+          conversationId: conversation.id,
+          userText: userMsg,
+        });
+        await updateConversationSummary(adminClient, conversation.id, resolvedSummary);
+        studentChatPersist = {
+          conversationId: conversation.id,
+          resolvedSummary,
+        };
+      } catch (persistErr) {
+        console.warn('[student_chatbot] persistence skipped:', persistErr.message);
+      }
+
+      logPiiAudit('outbound', { action: 'student_chatbot', outboundPrompt: prompt });
+    } else if (action === 'validate_5w1h' && payload) {
+      if (!isAiFormValidateEnabled()) {
+        return res.status(400).json({ error: 'AI 5W1H 驗證未啟用，請使用表單模式填寫六個欄位。' });
+      }
+
+      const fields = payload.fields;
+      if (fields && typeof fields === 'object') {
+        const formResult = validateW5h1hFields(fields);
+        return res.json({ result: formResult });
+      }
+
+      const text = String(payload.text || '').trim();
+      if (!text) {
+        return res.json({
+          result: {
+            complete: false,
+            missing: ['who', 'what', 'when', 'where', 'why', 'how'],
+            message: '請填寫備註內容，並涵蓋 5W1H（何人、何事、何時、何地、原因、如何）。',
+          },
+        });
+      }
+
+      prompt = buildValidate5w1hPrompt({
+        text,
+        context: String(payload.context || '').trim(),
+      });
+      response_json_schema = VALIDATE_5W1H_JSON_SCHEMA;
     } else if (action === 'timeline_summary' && payload) {
       const studentName = String(payload.student_name || '學生').trim();
       piiMaps = buildAliasMaps({
@@ -931,14 +1322,23 @@ User Query: "${redactedUserMsg}"`;
     }
 
     if (!prompt) {
+      if (action === 'student_chatbot') {
+        return res.status(503).json({
+          error: '學生 Chatbot 尚未在此 API 版本啟用，請停止舊程序後重新執行 npm run dev。',
+        });
+      }
       return res.status(400).json({ error: 'Valid action or prompt is required' });
     }
 
     const systemMessage = action === 'chatbot'
       ? CHATBOT_SYSTEM_MESSAGE
+      : action === 'student_chatbot'
+        ? STUDENT_CHATBOT_SYSTEM_MESSAGE
       : action === 'timeline_summary'
         ? TIMELINE_SYSTEM_MESSAGE
-        : null;
+        : action === 'validate_5w1h'
+          ? '你是香港特殊學校紀錄審查助手。只輸出符合 schema 的 JSON，使用繁體中文 message。'
+          : null;
 
     const completionMessages = systemMessage
       ? [{ role: 'system', content: systemMessage }, { role: 'user', content: prompt }]
@@ -946,9 +1346,9 @@ User Query: "${redactedUserMsg}"`;
 
     const requestBody = buildChatCompletionBody({
       model,
-      temperature: action === 'chatbot' ? 0.25 : action === 'timeline_summary' ? 0.35 : 0.3,
+      temperature: action === 'chatbot' || action === 'student_chatbot' ? 0.25 : action === 'timeline_summary' ? 0.35 : action === 'validate_5w1h' ? 0.1 : 0.3,
       messages: completionMessages,
-      max_tokens: action === 'timeline_summary' ? 1400 : 3000,
+      max_tokens: action === 'timeline_summary' ? 1400 : action === 'validate_5w1h' ? 400 : action === 'student_chatbot' ? 2000 : 3000,
       stream: wantStream && !response_json_schema,
       response_json_schema,
     });
@@ -958,10 +1358,39 @@ User Query: "${redactedUserMsg}"`;
       role: effectiveRole,
       action: action || 'prompt',
     };
-    const completionLabel = action === 'chatbot' ? 'chatbot_completion' : action === 'timeline_summary' ? 'timeline_summary' : 'llm_completion';
+    const completionLabel = action === 'chatbot'
+      ? 'chatbot_completion'
+      : action === 'student_chatbot'
+        ? 'student_chatbot_completion'
+        : action === 'timeline_summary'
+          ? 'timeline_summary'
+          : action === 'validate_5w1h'
+            ? 'validate_5w1h'
+            : 'llm_completion';
+
+    const persistStudentChatReply = async (assistantText) => {
+      if (!studentChatPersist?.conversationId || !assistantText?.trim()) return;
+      const cleaned = stripStudentChatDisclaimer(assistantText);
+      if (!cleaned) return;
+      try {
+        await appendStudentChatMessages(adminClient, {
+          conversationId: studentChatPersist.conversationId,
+          assistantText: cleaned,
+        });
+        if (studentChatPersist.resolvedSummary) {
+          await updateConversationSummary(
+            adminClient,
+            studentChatPersist.conversationId,
+            studentChatPersist.resolvedSummary,
+          );
+        }
+      } catch (persistErr) {
+        console.warn('[student_chatbot] failed to save assistant reply:', persistErr.message);
+      }
+    };
 
     if (wantStream && !response_json_schema) {
-      await streamChatCompletionToClient(res, {
+      const streamResult = await streamChatCompletionToClient(res, {
         baseUrl,
         apiKey,
         requestBody,
@@ -971,6 +1400,9 @@ User Query: "${redactedUserMsg}"`;
         students: rehydrateStudents,
         auditMeta: { action: completionLabel },
       });
+      if (action === 'student_chatbot') {
+        await persistStudentChatReply(streamResult?.deliveredToClient);
+      }
       return;
     }
 
@@ -983,7 +1415,12 @@ User Query: "${redactedUserMsg}"`;
     });
 
     if (!completionResult.ok) {
-      throw new Error(completionResult.errorText);
+      const detail = String(completionResult.errorText || '').trim();
+      throw new Error(
+        detail
+          ? `AI 服務錯誤：${detail.slice(0, 400)}`
+          : 'AI 服務暫時無法使用，請稍後再試。',
+      );
     }
 
     const responseData = completionResult.data;
@@ -1010,6 +1447,15 @@ User Query: "${redactedUserMsg}"`;
             console.error('Failed to parse JSON response:', content);
             throw new Error('Invalid JSON response from LLM');
         }
+    }
+
+    if (action === 'student_chatbot') {
+      await persistStudentChatReply(content);
+      return res.json({
+        result,
+        disclaimer: STUDENT_CHAT_DISCLAIMER,
+        conversation_id: studentChatPersist?.conversationId || null,
+      });
     }
 
     res.json({ result });
@@ -1082,9 +1528,190 @@ app.post('/api/admin/create-user', async (req, res) => {
   }
 });
 
+// Case 46: training_library bulk import (preview + commit)
+app.post('/api/training-library/import', async (req, res) => {
+  try {
+    const auth = await authenticateStaffRequest(req);
+    if (auth.error) {
+      return res.status(auth.error.status).json({ error: auth.error.message });
+    }
+
+    const { caller, adminClient, userProfile, actualRole } = auth;
+    const {
+      rows: bodyRows,
+      dryRun = true,
+      duplicateStrategy = 'skip',
+      translateMissing = false,
+      impersonate_role: impersonateRole,
+    } = req.body || {};
+
+    let importRows = bodyRows;
+    const parseErrors = [];
+    if (Array.isArray(bodyRows?.[0])) {
+      const parsed = parseSheetRows(bodyRows);
+      importRows = parsed.rows;
+      if (parsed.errors?.length) {
+        for (const msg of parsed.errors) parseErrors.push({ line: 0, issues: [msg] });
+      }
+    }
+
+    if (!Array.isArray(importRows) || importRows.length === 0) {
+      return res.status(400).json({ error: '沒有可匯入的資料列。' });
+    }
+
+    const effectiveRole = resolveEffectiveRole(actualRole, impersonateRole);
+    const canEditType = (type) => canEditTrainingLibraryType(effectiveRole, type);
+
+    const demoTenantId = userProfile?.role === 'demo_admin' ? caller.id : null;
+    let existingQuery = adminClient
+      .from('training_library')
+      .select('id, type, stage, title, language_code');
+    existingQuery = demoTenantId
+      ? existingQuery.eq('demo_tenant_id', demoTenantId)
+      : existingQuery.is('demo_tenant_id', null);
+    const { data: existingItems, error: existingError } = await existingQuery;
+    if (existingError) {
+      return res.status(500).json({ error: existingError.message || '無法讀取現有訓練資料' });
+    }
+
+    const apiKey = process.env.OPENAI_API_KEY;
+    const model = process.env.OPENAI_MODEL || 'openai/gpt-4.1-mini';
+    let baseUrl = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
+    if (baseUrl.endsWith('/chat/completions')) {
+      baseUrl = baseUrl.replace(/\/chat\/completions$/, '');
+    }
+
+    let translateFn = null;
+    if (translateMissing) {
+      if (!apiKey) {
+        return res.status(400).json({ error: '未設定 OPENAI_API_KEY，無法自動翻譯缺失語言。' });
+      }
+      translateFn = await makeTrainingTranslateFn({
+        baseUrl,
+        apiKey,
+        model,
+        meta: { userId: caller.id, action: 'training_library_import' },
+      });
+    }
+
+    const { preview, errors } = await processTrainingLibraryImport({
+      rows: importRows,
+      canEditType,
+      existingItems: existingItems || [],
+      duplicateStrategy,
+      translateMissing: Boolean(translateFn),
+      translateFn,
+    });
+
+    const allErrors = [...parseErrors, ...errors];
+
+    if (dryRun) {
+      return res.json({
+        dryRun: true,
+        preview,
+        errors: allErrors,
+        summary: {
+          total: preview.length,
+          ok: preview.filter((p) => p.status === 'ok').length,
+          error: preview.filter((p) => p.status === 'error').length,
+          willInsert: preview.filter((p) => p.status === 'ok' && p.action === 'insert').length,
+          willUpdate: preview.filter((p) => p.status === 'ok' && p.action === 'update').length,
+          willSkip: preview.filter((p) => p.status === 'ok' && p.action === 'skip').length,
+        },
+      });
+    }
+
+    const log = [];
+    let success = 0;
+    let failed = 0;
+    let skipped = 0;
+    let updated = 0;
+
+    for (const item of preview) {
+      if (item.status !== 'ok') {
+        failed += 1;
+        log.push({
+          lineStart: item.lineStart,
+          type: item.type,
+          title: item.title || item.title_en,
+          status: 'failed',
+          reason: item.issues?.join('；') || '驗證失敗',
+        });
+        continue;
+      }
+      if (item.action === 'skip') {
+        skipped += 1;
+        log.push({
+          lineStart: item.lineStart,
+          type: item.type,
+          title: item.title || item.title_en,
+          status: 'skipped',
+          reason: '重複項目已略過',
+        });
+        continue;
+      }
+
+      const payload = recordToDbPayload(item, demoTenantId);
+      try {
+        if (item.action === 'update' && item.existingId) {
+          const { error: updateError } = await adminClient
+            .from('training_library')
+            .update(payload)
+            .eq('id', item.existingId);
+          if (updateError) throw updateError;
+          updated += 1;
+          log.push({
+            lineStart: item.lineStart,
+            type: item.type,
+            title: payload.title,
+            status: 'updated',
+          });
+        } else {
+          const { error: insertError } = await adminClient
+            .from('training_library')
+            .insert(payload);
+          if (insertError) throw insertError;
+          success += 1;
+          log.push({
+            lineStart: item.lineStart,
+            type: item.type,
+            title: payload.title,
+            status: 'inserted',
+          });
+        }
+      } catch (err) {
+        failed += 1;
+        log.push({
+          lineStart: item.lineStart,
+          type: item.type,
+          title: item.title || item.title_en,
+          status: 'failed',
+          reason: err.message || '寫入失敗',
+        });
+      }
+    }
+
+    return res.json({
+      dryRun: false,
+      preview,
+      errors: allErrors,
+      log,
+      summary: { success, updated, skipped, failed, total: preview.length },
+    });
+  } catch (error) {
+    console.error('Training library import error:', error);
+    return res.status(500).json({ error: error.message || '匯入時發生錯誤' });
+  }
+});
+
 // Basic health check endpoint
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    aiFormValidateEnabled: isAiFormValidateEnabled(),
+    features: ['validate_5w1h', 'chatbot', 'timeline_summary', 'student_chatbot', 'training_library_import'],
+  });
 });
 
 // Serve frontend in production
@@ -1100,6 +1727,20 @@ if (process.env.NODE_ENV === 'production') {
 const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on port ${PORT} (listening on all interfaces)`);
 });
+
+server.on('error', (err) => {
+  if (err?.code === 'EADDRINUSE') {
+    console.error(`[API] Port ${PORT} is already in use. Stop the other server or change PORT.`);
+  } else {
+    console.error('[API] Server failed to start:', err);
+  }
+  process.exit(1);
+});
+
+// Keep alive when spawned under concurrently/npm (non-TTY stdin may otherwise end the process on Windows)
+if (!process.stdin.isTTY) {
+  process.stdin.resume();
+}
 
 // Node's HTTP server defaults include a finite request timeout (e.g. 5 minutes).
 // LLM calls can exceed that; 0 disables these timeouts for long upstream waits.
