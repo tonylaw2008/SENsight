@@ -3,7 +3,7 @@ import { Outlet, Link, useLocation } from 'react-router-dom';
 import {
   LayoutDashboard, Users, Bell, BookOpen, FileText,
   Shield, ChevronLeft, ChevronRight,
-  Menu, UserCircle, MessageSquare, TrendingUp, Eye, UserPlus, LogOut } from
+  Menu, UserCircle, MessageSquare, TrendingUp, Eye, UserPlus, LogOut, Award } from
 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -25,7 +25,8 @@ const navItems = [
 { path: '/TherapyDashboard', label: '學生進度儀表板', icon: TrendingUp },
 { path: '/AnnualReport', label: '年度報告', icon: FileText },
 { path: '/UserManagement', label: '用戶管理', icon: UserPlus, adminOnly: true },
-{ path: '/AdminPermissions', label: '權限管理', icon: Shield, adminOnly: true }];
+{ path: '/AdminPermissions', label: '權限管理', icon: Shield, adminOnly: true },
+{ path: '/SkillDimensions', label: '能力維度', icon: Award, adminOnly: true }];
 
 
 export default function AppLayout() {

@@ -3,6 +3,7 @@ import { Loader2, Upload, Trash2, ExternalLink } from 'lucide-react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { supabase } from '@/api/supabaseClient';
+import { openTrainingMediaUrl } from '@/lib/trainingMediaUrl';
 import {
   createTrainingLibraryMedia,
   deleteTrainingLibraryMedia,
@@ -159,10 +160,7 @@ export default function TrainingLibraryMediaDialog({
                       variant="ghost"
                       className="h-8 px-2"
                       title="開啟"
-                      onClick={() => {
-                        const { data } = supabase.storage.from('documents').getPublicUrl(m.storage_path);
-                        window.open(data.publicUrl, '_blank', 'noopener');
-                      }}
+                      onClick={() => openTrainingMediaUrl(m.storage_path)}
                     >
                       <ExternalLink className="w-4 h-4" />
                     </Button>

@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { ArrowLeft, AlertTriangle, CheckCircle, Edit, Save, X, Target, Camera, Loader2, Plus, Star, ChevronDown, ChevronUp, Clock, Pause, Trash2, MoreHorizontal, MessageSquare } from 'lucide-react';
+import { ArrowLeft, AlertTriangle, CheckCircle, Edit, Save, X, Target, Camera, Loader2, Plus, Star, ChevronDown, ChevronUp, Clock, Pause, Trash2, MoreHorizontal, MessageSquare, Award } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -21,6 +21,7 @@ import MedicalRecord from '@/components/students/MedicalRecord';
 import PersonalInfo from '@/components/students/PersonalInfo';
 import MilestoneTracker from '@/components/students/MilestoneTracker';
 import StudentChatPanel from '@/components/students/StudentChatPanel';
+import SkillRatingDialog from '@/components/students/SkillRatingDialog';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useAuth } from '@/lib/AuthContext';
 import FiveWOneHInput from '@/components/forms/FiveWOneHInput';
@@ -37,6 +38,9 @@ import {
   ALL_GOAL_TYPES,
   LEGACY_TAB_REDIRECT,
 } from '@/lib/therapyTypes';
+import { getTrainingLibraryLanguage } from '@/lib/trainingLibraryLanguagePreference';
+import { getLibraryItemsForLanguage } from '@/lib/trainingLibraryDisplay';
+import { openTrainingMediaUrl } from '@/lib/trainingMediaUrl';
 
 const DISABILITY_COLORS = {
   'PD (肢體殘障)': 'bg-blue-100 text-blue-700 border-blue-200',
@@ -84,6 +88,7 @@ export default function StudentProfile() {
   const { user } = useAuth();
   const canUseAi = user?.profile?.can_use_ai !== false;
   const [chatOpen, setChatOpen] = useState(false);
+  const [skillRatingType, setSkillRatingType] = useState(null);
 
   const { data: rolePermissionsDb = [] } = useQuery({
     queryKey: ['role_permissions'],
@@ -146,6 +151,26 @@ export default function StudentProfile() {
   const [addGoalForm, setAddGoalForm] = useState({ type: 'PT', stage: '', item_id: '', custom_note: '', target_date: '', start_date: '' });
 
   const { data: TRAINING_LIBRARY = [] } = useQuery({ queryKey: ['training_library'], queryFn: () => TrainingLibraryItem.list() });
+
+  const { data: addGoalMediaCounts = {} } = useQuery({
+    queryKey: ['training_library_media_counts', addGoalForm.type, addGoalForm.stage],
+    queryFn: async () => {
+      const items = getLibraryItemsForLanguage(TRAINING_LIBRARY, addGoalForm.type, getTrainingLibraryLanguage())
+        .filter((i) => i.stage === addGoalForm.stage);
+      const ids = items.map((i) => i.id);
+      if (!ids.length) return {};
+      const { data, error } = await supabase
+        .from('training_library_media')
+        .select('training_item_id')
+        .in('training_item_id', ids);
+      if (error) throw error;
+      return (data || []).reduce((acc, m) => {
+        acc[m.training_item_id] = (acc[m.training_item_id] || 0) + 1;
+        return acc;
+      }, {});
+    },
+    enabled: showAddGoal && !!addGoalForm.stage,
+  });
 
   const updateStudentFieldMutation = useMutation({
     mutationFn: ({ field, value }) => Student.update(effectiveStudent.id, { [field]: value }),
@@ -223,6 +248,13 @@ export default function StudentProfile() {
     for (const key of permKeys) {
       if ((defaultEditable[key] || ['admin']).includes(currentRole)) return true;
     }
+    return false;
+  };
+  const canEditSkillRating = (type) => {
+    if (['admin', 'principal', 'vice_principal', 'assistant_principal'].includes(currentRole)) return true;
+    if (type === 'PT' && currentRole === 'pt') return canEditCategory('pt');
+    if (type === 'OT' && currentRole === 'ot') return canEditCategory('ot');
+    if (type === 'ST' && currentRole === 'st') return canEditCategory('st');
     return false;
   };
   const startEdit = () => {
@@ -451,6 +483,23 @@ export default function StudentProfile() {
                   {(!data.weekly_rehab_focus || data.weekly_rehab_focus.length === 0) && <p className="text-sm text-muted-foreground">無記錄</p>}
                 </div>
               )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="pb-2"><CardTitle className="text-base flex items-center gap-2"><Award className="w-4 h-4" /> 能力維度評分</CardTitle></CardHeader>
+            <CardContent className="flex flex-wrap gap-2">
+              {['PT', 'OT', 'ST'].filter((t) => canAccess(t.toLowerCase())).map((type) => (
+                <Button
+                  key={type}
+                  size="sm"
+                  variant="outline"
+                  className="text-xs"
+                  onClick={() => setSkillRatingType(type)}
+                >
+                  {type} 能力維度評分
+                </Button>
+              ))}
             </CardContent>
           </Card>
 
@@ -775,12 +824,24 @@ export default function StudentProfile() {
         />
       )}
 
+      <SkillRatingDialog
+        open={!!skillRatingType}
+        onOpenChange={(v) => !v && setSkillRatingType(null)}
+        student={effectiveStudent}
+        therapyType={skillRatingType}
+        canEdit={skillRatingType ? canEditSkillRating(skillRatingType) : false}
+      />
+
       {/* Add Goal Dialog */}
       <Dialog open={showAddGoal} onOpenChange={v => !v && setShowAddGoal(false)}>
         <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
           <DialogHeader><DialogTitle>為 {effectiveStudent?.name_zh} 新增目標</DialogTitle></DialogHeader>
           {(() => {
-            const libraryOfType = TRAINING_LIBRARY.filter(i => i.type === addGoalForm.type);
+            const libraryOfType = getLibraryItemsForLanguage(
+              TRAINING_LIBRARY,
+              addGoalForm.type,
+              getTrainingLibraryLanguage(),
+            );
             const stagesOfType = [...new Set(libraryOfType.map(i => i.stage))];
             const itemsOfStage = libraryOfType.filter(i => i.stage === addGoalForm.stage);
             return (
@@ -809,12 +870,31 @@ export default function StudentProfile() {
                     <Select value={addGoalForm.item_id} onValueChange={v => setAddGoalForm(p => ({ ...p, item_id: v }))}>
                       <SelectTrigger className="h-9"><SelectValue placeholder="請選擇項目" /></SelectTrigger>
                       <SelectContent>
-                        {itemsOfStage.map(i => <SelectItem key={i.id} value={i.id}>{i.category ? `[${i.category}] ` : ''}{i.title}</SelectItem>)}
+                        {itemsOfStage.map(i => {
+                          const mediaCount = addGoalMediaCounts[i.id] || 0;
+                          return (
+                            <SelectItem key={i.id} value={i.id}>
+                              {i.category ? `[${i.category}] ` : ''}{i.title}
+                              {mediaCount > 0 ? ` · 📎 ${mediaCount}` : ''}
+                            </SelectItem>
+                          );
+                        })}
                       </SelectContent>
                     </Select>
                     {addGoalForm.item_id && (() => {
-                      const item = TRAINING_LIBRARY.find(i => i.id === addGoalForm.item_id);
-                      return item?.description ? <p className="text-xs text-muted-foreground mt-1 bg-muted/50 rounded p-2">{item.description}</p> : null;
+                      const item = itemsOfStage.find(i => i.id === addGoalForm.item_id)
+                        || TRAINING_LIBRARY.find(i => i.id === addGoalForm.item_id);
+                      const mediaCount = addGoalMediaCounts[addGoalForm.item_id] || 0;
+                      return (
+                        <>
+                          {item?.description && (
+                            <p className="text-xs text-muted-foreground mt-1 bg-muted/50 rounded p-2">{item.description}</p>
+                          )}
+                          {mediaCount > 0 && (
+                            <p className="text-xs text-primary mt-1">此項目含 {mediaCount} 個媒體附件</p>
+                          )}
+                        </>
+                      );
                     })()}
                   </div>
                 )}
@@ -1253,10 +1333,7 @@ function TherapySection({ type, student, color, goals = [], scores = [], canEdit
                         key={m.id}
                         type="button"
                         className="w-full text-left text-xs underline text-primary truncate"
-                        onClick={() => {
-                          const { data } = supabase.storage.from('documents').getPublicUrl(m.storage_path);
-                          window.open(data.publicUrl, '_blank', 'noopener');
-                        }}
+                        onClick={() => openTrainingMediaUrl(m.storage_path)}
                       >
                         {m.file_name}
                       </button>

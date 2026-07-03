@@ -22,12 +22,6 @@ import RichMarkdown from '@/components/ui/RichMarkdown';
 const MAX_CHAT_MESSAGES = 10;
 const EMPTY_BOT_FALLBACK = '抱歉，未能產生回覆，請重新提問。';
 
-const STUDENT_SUGGESTIONS = [
-  '這位學生的整體進度如何？',
-  '最近有哪些里程碑或評分紀錄？',
-  '目前的訓練目標狀態是什麼？',
-];
-
 function BotMessageContent({ text, showCursor }) {
   const usePlainLayout = text.includes('【學生】') || text.includes('【重點】');
 
@@ -63,7 +57,7 @@ function buildHistoryForApi(msgs) {
 function buildGreeting(student) {
   const code = student?.student_code || student?.student_id || '—';
   const name = student?.name_zh || '學生';
-  return `你好！我是「${name}」的專屬查詢助理（${code}）。\n\n我可根據系統紀錄回答：訓練目標與評分（PT/OT/ST/遊戲治療/情緒治療/行為治療/學科）、醫療與安全、社工、學業行為、交通、里程碑與成長軌跡等。請直接輸入問題，或點選下方建議。`;
+  return `你好！我是「${name}」的專屬查詢助理（${code}）。\n\n我可根據系統紀錄回答：訓練目標與評分（PT/OT/ST/遊戲治療/情緒治療/行為治療/學科）、醫療與安全、社工、學業行為、交通、里程碑與成長軌跡等。請直接輸入問題。`;
 }
 
 export default function StudentChatPanel({ open, onOpenChange, student }) {
@@ -272,7 +266,7 @@ export default function StudentChatPanel({ open, onOpenChange, student }) {
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full sm:max-w-md flex flex-col p-0 gap-0">
+      <SheetContent side="right" className="w-full sm:max-w-md flex flex-col p-0 gap-0 [&>button]:hidden">
         <SheetHeader className="px-4 py-3 border-b bg-primary text-primary-foreground space-y-2">
           <div className="flex items-center justify-between">
             <SheetTitle className="text-primary-foreground text-base flex items-center gap-2">
@@ -369,19 +363,6 @@ export default function StudentChatPanel({ open, onOpenChange, student }) {
             </div>
           )}
           <div ref={endRef} />
-        </div>
-
-        <div className="px-3 pb-1.5 flex gap-1 flex-wrap border-t pt-2">
-          {STUDENT_SUGGESTIONS.map((s) => (
-            <button
-              key={s}
-              type="button"
-              onClick={() => setInput(s)}
-              className="text-[11px] bg-primary/10 text-primary px-2 py-1 rounded-full hover:bg-primary/20 transition-colors text-left"
-            >
-              {s}
-            </button>
-          ))}
         </div>
 
         <div className="p-3 border-t flex gap-2 items-end">

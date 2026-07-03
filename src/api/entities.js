@@ -82,6 +82,12 @@ function createEntity(tableName, defaultSelect = '*') {
         if (retry.error) throw retry.error;
         return retry.data;
       }
+      if (record?.item_id && isMissingColumnError(error, 'item_id')) {
+        const { item_id, ...rest } = record;
+        const retry = await supabase.from(tableName).insert(rest).select().single();
+        if (retry.error) throw retry.error;
+        return retry.data;
+      }
       if (hasI18nFields(record) && isMissingColumnError(error, 'stage_en')) {
         const retry = await supabase.from(tableName).insert(stripI18nFields(record)).select().single();
         if (retry.error) throw retry.error;

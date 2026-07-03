@@ -31,6 +31,7 @@ import {
 } from './lib/trainingLibraryImport.js';
 import { canEditTrainingLibraryType } from './lib/trainingLibraryRoles.js';
 import { translateTrainingFields, applyTranslation } from './lib/trainingLibraryTranslate.js';
+import { validateFilterQuery, applyStudentFilter, studentToExportRow } from './lib/queryBuilder.js';
 import XLSX from 'xlsx';
 
 const CHAT_USER_MSG_MAX = 100;
@@ -1913,13 +1914,104 @@ app.delete('/api/training-library/media/:mediaId', async (req, res) => {
   }
 });
 
+function calcStudentAge(dob) {
+  if (!dob) return null;
+  const today = new Date();
+  const birth = new Date(dob);
+  if (Number.isNaN(birth.getTime())) return null;
+  let age = today.getFullYear() - birth.getFullYear();
+  if (today.getMonth() < birth.getMonth() || (today.getMonth() === birth.getMonth() && today.getDate() < birth.getDate())) age--;
+  return age;
+}
+
+async function fetchStudentsForQuery(adminClient, userProfile, caller) {
+  const demoTenantId = userProfile?.role === 'demo_admin' ? caller.id : null;
+  let query = adminClient
+    .from('students')
+    .select('id, student_code, student_id, name_zh, name_en, class_name, gender, nationality, status, date_of_birth')
+    .neq('status', '已封存')
+    .order('name_zh', { ascending: true });
+  if (demoTenantId) {
+    query = query.eq('demo_tenant_id', demoTenantId);
+  } else {
+    query = query.is('demo_tenant_id', null);
+  }
+  const { data, error } = await query;
+  if (error) throw error;
+  return (data || []).map((s) => ({ ...s, age: calcStudentAge(s.date_of_birth) }));
+}
+
+async function runStudentQuery(adminClient, userProfile, caller, filterInput) {
+  const parsed = validateFilterQuery(filterInput);
+  if (!parsed.ok) {
+    const err = new Error(parsed.error || 'Invalid filter');
+    err.status = parsed.status || 400;
+    throw err;
+  }
+
+  const students = await fetchStudentsForQuery(adminClient, userProfile, caller);
+  const studentIds = students.map((s) => s.id);
+
+  let skillRatings = [];
+  let goals = [];
+  if (studentIds.length > 0) {
+    const [{ data: ratings }, { data: goalRows }] = await Promise.all([
+      adminClient.from('student_skill_ratings').select('student_id, type, dimension, skill_dimension_id, score').in('student_id', studentIds),
+      adminClient.from('student_goals').select('student_id, title, type').in('student_id', studentIds),
+    ]);
+    skillRatings = ratings || [];
+    goals = goalRows || [];
+  }
+
+  const filtered = applyStudentFilter(students, parsed.filter, { skillRatings, goals });
+  return { filter: parsed.filter, students: filtered };
+}
+
+// Part 3 Case 35/37: safe student query + export
+app.post('/api/students/query', async (req, res) => {
+  try {
+    const auth = await authenticateStaffRequest(req);
+    if (auth.error) return res.status(auth.error.status).json({ error: auth.error.message });
+
+    const result = await runStudentQuery(auth.adminClient, auth.userProfile, auth.caller, req.body?.filter || {});
+    return res.json({ total: result.students.length, students: result.students });
+  } catch (err) {
+    const status = err.status || 500;
+    return res.status(status).json({ error: err.message || '查詢失敗' });
+  }
+});
+
+app.post('/api/students/export', async (req, res) => {
+  try {
+    const auth = await authenticateStaffRequest(req);
+    if (auth.error) return res.status(auth.error.status).json({ error: auth.error.message });
+
+    const result = await runStudentQuery(auth.adminClient, auth.userProfile, auth.caller, req.body?.filter || {});
+    const exportRows = result.students.map(studentToExportRow);
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.json_to_sheet(exportRows);
+    XLSX.utils.book_append_sheet(wb, ws, '學生報表');
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+    const yyyyMMdd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const downloadName = `學生報表_${yyyyMMdd}.xlsx`;
+    const asciiDownloadName = `students_${yyyyMMdd}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${asciiDownloadName}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`);
+    return res.send(buffer);
+  } catch (err) {
+    const status = err.status || 500;
+    return res.status(status).json({ error: err.message || '匯出失敗' });
+  }
+});
+
 // Basic health check endpoint
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
     aiFormValidateEnabled: isAiFormValidateEnabled(),
-    features: ['validate_5w1h', 'chatbot', 'timeline_summary', 'student_chatbot', 'training_library_import', 'training_library_export', 'training_library_media'],
+    features: ['validate_5w1h', 'chatbot', 'timeline_summary', 'student_chatbot', 'training_library_import', 'training_library_export', 'training_library_media', 'student_query', 'student_export'],
   });
 });
 

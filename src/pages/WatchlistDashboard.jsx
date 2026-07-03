@@ -3,7 +3,7 @@ import {
   Eye, Plus, Trash2, UserPlus, UserMinus, Search, AlertTriangle, Pill,
   Trophy, Edit2, Check, Zap,
   Utensils, ChevronDown, ChevronUp,
-  ShieldAlert, Stethoscope, BellRing
+  ShieldAlert, Stethoscope, BellRing, RefreshCw, Camera
 } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -19,6 +19,8 @@ import useDemoUser from '@/lib/demoUser';
 import { Link } from 'react-router-dom';
 import usePagination from '@/lib/usePagination';
 import PaginationBar from '@/components/ui/PaginationBar';
+import DynamicWatchGroupFilterEditor from '@/components/watchlist/DynamicWatchGroupFilterEditor';
+import { queryStudents } from '@/api/studentQuery';
 
 const GROUP_COLORS = [
   '#6366f1', '#ef4444', '#f97316', '#22c55e', '#0ea5e9', '#a855f7', '#ec4899', '#14b8a6',
@@ -43,7 +45,7 @@ export default function WatchlistDashboard() {
   const [showNewGroup, setShowNewGroup] = useState(false);
   const [showAddStudent, setShowAddStudent] = useState(false);
   const [studentSearch, setStudentSearch] = useState('');
-  const [newGroup, setNewGroup] = useState({ name: '', description: '', color: '#6366f1' });
+  const [newGroup, setNewGroup] = useState({ name: '', description: '', color: '#6366f1', group_mode: 'static', filter_definition: { logic: 'and', conditions: [] } });
   const [editingGroupId, setEditingGroupId] = useState(null);
   const [editName, setEditName] = useState('');
   const [expandedCards, setExpandedCards] = useState({});
@@ -72,7 +74,7 @@ export default function WatchlistDashboard() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['watch-groups'] });
       setShowNewGroup(false);
-      setNewGroup({ name: '', description: '', color: '#6366f1' });
+      setNewGroup({ name: '', description: '', color: '#6366f1', group_mode: 'static', filter_definition: { logic: 'and', conditions: [] } });
     },
   });
 
@@ -122,8 +124,18 @@ export default function WatchlistDashboard() {
 
   // Derived data
   const selectedGroup = groups.find(g => g.id === selectedGroupId);
+  const isDynamicGroup = selectedGroup?.group_mode === 'dynamic';
+
+  const { data: dynamicQueryResult, isLoading: dynamicLoading, refetch: refetchDynamic } = useQuery({
+    queryKey: ['watch-group-dynamic', selectedGroupId, JSON.stringify(selectedGroup?.filter_definition)],
+    queryFn: () => queryStudents(selectedGroup.filter_definition),
+    enabled: !!selectedGroup && isDynamicGroup && !!selectedGroup?.filter_definition?.conditions?.length,
+  });
+
   const selectedStudentLinks = groupStudents.filter(gs => gs.group_id === selectedGroupId);
-  const selectedStudentIds = selectedStudentLinks.map(gs => gs.student_id);
+  const staticStudentIds = selectedStudentLinks.map(gs => gs.student_id);
+  const dynamicStudentIds = (dynamicQueryResult?.students || []).map((s) => s.id);
+  const selectedStudentIds = isDynamicGroup ? dynamicStudentIds : staticStudentIds;
   const selectedStudents = allStudents.filter(s => selectedStudentIds.includes(s.id));
 
   const getLatestMilestone = (sid) => recentMilestones.find(m => m.student_id === sid);
@@ -232,7 +244,12 @@ export default function WatchlistDashboard() {
                         </Button>
                       </div>
                     ) : (
-                      <p className="font-medium text-sm truncate">{g.name}</p>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <p className="font-medium text-sm truncate">{g.name}</p>
+                        {g.group_mode === 'dynamic' && (
+                          <Badge variant="outline" className="text-[9px] px-1 py-0 shrink-0">動態</Badge>
+                        )}
+                      </div>
                     )}
                     {g.description && editingGroupId !== g.id && (
                       <p className="text-xs text-muted-foreground truncate">{g.description}</p>
@@ -244,7 +261,9 @@ export default function WatchlistDashboard() {
                         {groupAlertCount}
                       </span>
                     )}
-                    <Badge variant="secondary" className="text-xs">{count}</Badge>
+                    <Badge variant="secondary" className="text-xs">
+                      {g.group_mode === 'dynamic' ? '自動' : count}
+                    </Badge>
                   </div>
                   {isSelected && editingGroupId !== g.id && (
                     <div className="flex gap-0.5">
@@ -274,14 +293,51 @@ export default function WatchlistDashboard() {
             <div className="space-y-4">
               {/* Group header + add */}
               <div className="flex items-center justify-between flex-wrap gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <div className="w-4 h-4 rounded-full" style={{ backgroundColor: selectedGroup.color }} />
                   <h2 className="text-lg font-bold">{selectedGroup.name}</h2>
+                  {isDynamicGroup && <Badge variant="outline" className="text-xs">動態關注組</Badge>}
                   <Badge variant="outline" className="text-xs">{selectedStudents.length} 名學生</Badge>
+                  {isDynamicGroup && dynamicLoading && <span className="text-xs text-muted-foreground">計算中...</span>}
                 </div>
-                <Button size="sm" variant="outline" className="gap-1.5 text-xs" onClick={() => setShowAddStudent(true)}>
-                  <UserPlus className="w-3.5 h-3.5" /> 新增學生
-                </Button>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {isDynamicGroup && (
+                    <>
+                      <Button size="sm" variant="outline" className="gap-1.5 text-xs" onClick={() => refetchDynamic()}>
+                        <RefreshCw className="w-3.5 h-3.5" /> 重新整理名單
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="gap-1.5 text-xs"
+                        onClick={async () => {
+                          if (!dynamicQueryResult?.students?.length) return;
+                          const created = await WatchGroup.create({
+                            name: `${selectedGroup.name}（快照）`,
+                            description: selectedGroup.description,
+                            color: selectedGroup.color,
+                            owner_email: userEmail,
+                            group_mode: 'static',
+                            filter_definition: null,
+                          });
+                          for (const s of dynamicQueryResult.students) {
+                            await WatchGroupStudent.create({ group_id: created.id, student_id: s.id });
+                          }
+                          qc.invalidateQueries({ queryKey: ['watch-groups'] });
+                          qc.invalidateQueries({ queryKey: ['watch-group-students'] });
+                          setSelectedGroupId(created.id);
+                        }}
+                      >
+                        <Camera className="w-3.5 h-3.5" /> 快照為靜態組
+                      </Button>
+                    </>
+                  )}
+                  {!isDynamicGroup && (
+                    <Button size="sm" variant="outline" className="gap-1.5 text-xs" onClick={() => setShowAddStudent(true)}>
+                      <UserPlus className="w-3.5 h-3.5" /> 新增學生
+                    </Button>
+                  )}
+                </div>
               </div>
 
               {/* Alerts banner */}
@@ -640,9 +696,43 @@ export default function WatchlistDashboard() {
                 ))}
               </div>
             </div>
+            <div>
+              <label className="text-xs font-medium text-muted-foreground mb-1.5 block">組別類型</label>
+              <div className="flex gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={newGroup.group_mode === 'static' ? 'default' : 'outline'}
+                  onClick={() => setNewGroup((p) => ({ ...p, group_mode: 'static' }))}
+                >
+                  靜態關注組
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={newGroup.group_mode === 'dynamic' ? 'default' : 'outline'}
+                  onClick={() => setNewGroup((p) => ({ ...p, group_mode: 'dynamic' }))}
+                >
+                  動態關注組
+                </Button>
+              </div>
+            </div>
+            {newGroup.group_mode === 'dynamic' && (
+              <DynamicWatchGroupFilterEditor
+                value={newGroup.filter_definition}
+                onChange={(filter_definition) => setNewGroup((p) => ({ ...p, filter_definition }))}
+              />
+            )}
             <div className="flex justify-end gap-2 pt-1">
               <Button variant="outline" onClick={() => setShowNewGroup(false)}>取消</Button>
-              <Button onClick={() => createGroupMutation.mutate({ ...newGroup, owner_email: userEmail })} disabled={!newGroup.name.trim() || createGroupMutation.isPending}>
+              <Button
+                onClick={() => createGroupMutation.mutate({
+                  ...newGroup,
+                  owner_email: userEmail,
+                  filter_definition: newGroup.group_mode === 'dynamic' ? newGroup.filter_definition : null,
+                })}
+                disabled={!newGroup.name.trim() || createGroupMutation.isPending || (newGroup.group_mode === 'dynamic' && !newGroup.filter_definition?.conditions?.length)}
+              >
                 {createGroupMutation.isPending ? '建立中...' : '建立'}
               </Button>
             </div>

@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Search, X, SlidersHorizontal, Archive, UserPlus } from 'lucide-react';
+import { Search, X, SlidersHorizontal, Archive, UserPlus, Download, Loader2 } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -17,6 +17,8 @@ import useDemoUser from '@/lib/demoUser';
 import { useAuth } from '@/lib/AuthContext';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { StudentGoal, Student } from '@/api/entities';
+import { exportStudentsExcel } from '@/api/studentQuery';
+import { buildStudentListFilter } from '@/lib/buildStudentListFilter';
 
 const ALL_CLASSES = ['1A','1B','2A','2B','3A','3B','4A','4B','5A','5B','6A','6B'];
 
@@ -122,6 +124,7 @@ export default function StudentList() {
   const [filterAgeMax, setFilterAgeMax] = useState('');
   const [filterBirthMonth, setFilterBirthMonth] = useState('all');
   const [showFilters, setShowFilters] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const { data: studentGoals = [] } = useQuery({
     queryKey: ['student_goals'],
     queryFn: () => StudentGoal.list('-assigned_date'),
@@ -166,6 +169,28 @@ export default function StudentList() {
     setFilterAgeMin('');
     setFilterAgeMax('');
     setFilterBirthMonth('all');
+  };
+
+  const currentFilter = useMemo(() => buildStudentListFilter({
+    search,
+    filterGender,
+    filterClass,
+    filterNationality,
+    filterDisability,
+    filterAgeMin,
+    filterAgeMax,
+    filterBirthMonth,
+  }), [search, filterGender, filterClass, filterNationality, filterDisability, filterAgeMin, filterAgeMax, filterBirthMonth]);
+
+  const handleExport = async () => {
+    setExporting(true);
+    try {
+      await exportStudentsExcel(currentFilter);
+    } catch (err) {
+      alert(err.message || '匯出失敗');
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
@@ -242,6 +267,10 @@ export default function StudentList() {
             <X className="w-4 h-4" />
           </Button>
         )}
+        <Button variant="outline" className="gap-2" onClick={handleExport} disabled={exporting}>
+          {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+          匯出 Excel
+        </Button>
       </div>
 
       {/* Filters panel */}

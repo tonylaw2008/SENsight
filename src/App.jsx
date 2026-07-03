@@ -19,6 +19,7 @@ import StudentGoals from '@/pages/StudentGoals';
 import ContactBook from '@/pages/ContactBook';
 import TherapyDashboard from '@/pages/TherapyDashboard';
 import WatchlistDashboard from '@/pages/WatchlistDashboard';
+import SkillDimensionsAdmin from '@/pages/SkillDimensionsAdmin';
 import UserManagement from '@/pages/UserManagement';
 import AnnualReport from '@/pages/AnnualReport';
 import SignIn from '@/pages/SignIn';
@@ -56,6 +57,7 @@ const AuthenticatedApp = () => {
           <Route path="/StudentProfile" element={<StudentProfile />} />
           <Route path="/Notifications" element={<Notifications />} />
           <Route path="/AdminPermissions" element={<AdminPermissions />} />
+          <Route path="/SkillDimensions" element={<SkillDimensionsAdmin />} />
           <Route path="/TrainingLibrary" element={<TrainingLibrary />} />
           <Route path="/StudentGoals" element={<StudentGoals />} />
           <Route path="/ContactBook" element={<ContactBook />} />

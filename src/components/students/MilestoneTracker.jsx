@@ -7,9 +7,10 @@ import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Plus, Trophy, TrendingUp } from 'lucide-react';
+import { Plus, Trophy, TrendingUp, Upload } from 'lucide-react';
 import useDemoUser from '@/lib/demoUser';
 import FiveWOneHInput from '@/components/forms/FiveWOneHInput';
+import MilestoneMediaDialog from '@/components/students/MilestoneMediaDialog';
 import {
   emptyW5h1hFields,
   isAiFormValidateEnabled,
@@ -49,6 +50,7 @@ export default function MilestoneTracker({ studentId, studentName, initialOpen =
   const [w5h1hError, setW5h1hError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [aiValidated, setAiValidated] = useState(false);
+  const [mediaMilestone, setMediaMilestone] = useState(null);
   const aiFormMode = isAiFormValidateEnabled();
   const qc = useQueryClient();
 
@@ -205,7 +207,19 @@ export default function MilestoneTracker({ studentId, studentName, initialOpen =
                             <Badge className={`text-[10px] px-1.5 py-0 ${LEVEL_COLORS[m.level]}`}>{m.level}</Badge>
                           </div>
                         </div>
-                        <span className="text-xs text-muted-foreground flex-shrink-0">{m.achieved_date}</span>
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7"
+                            title="上載媒體"
+                            onClick={() => setMediaMilestone(m)}
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                          </Button>
+                          <span className="text-xs text-muted-foreground">{m.achieved_date}</span>
+                        </div>
                       </div>
                       {m.description && <p className="text-xs text-muted-foreground mt-1.5">{m.description}</p>}
                       {m.evidence_notes && (
@@ -272,6 +286,14 @@ export default function MilestoneTracker({ studentId, studentName, initialOpen =
           </div>
         </DialogContent>
       </Dialog>
+
+      <MilestoneMediaDialog
+        open={!!mediaMilestone}
+        onOpenChange={(v) => !v && setMediaMilestone(null)}
+        milestone={mediaMilestone}
+        studentId={studentId}
+        canEdit={canAdd}
+      />
     </div>
   );
 }

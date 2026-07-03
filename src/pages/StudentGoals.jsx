@@ -24,6 +24,8 @@ import {
   ALL_GOAL_TYPES,
   EXTENDED_THERAPY_TABS,
 } from '@/lib/therapyTypes';
+import { getTrainingLibraryLanguage } from '@/lib/trainingLibraryLanguagePreference';
+import { getLibraryItemsForLanguage } from '@/lib/trainingLibraryDisplay';
 
 const CORE_TYPE_COLORS = {
   PT: { badge: 'bg-green-100 text-green-700', border: 'border-l-green-500', score: 'bg-green-500' },
@@ -102,7 +104,11 @@ export default function StudentGoals() {
   const aiFormMode = isAiFormValidateEnabled();
   const [addForm, setAddForm] = useState({ type: 'PT', stage: '', item_id: '', custom_note: '', target_date: '' });
 
-  const libraryOfType = TRAINING_LIBRARY.filter(i => i.type === addForm.type);
+  const libraryOfType = getLibraryItemsForLanguage(
+    TRAINING_LIBRARY,
+    addForm.type,
+    getTrainingLibraryLanguage(),
+  );
   const stagesOfType = [...new Set(libraryOfType.map(i => i.stage))];
   const itemsOfStage = libraryOfType.filter(i => i.stage === addForm.stage);
 
